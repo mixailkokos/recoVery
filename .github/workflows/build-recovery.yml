@@ -1,0 +1,754 @@
+name: Build Custom Recovery (recoVery)
+
+on:
+  workflow_dispatch:
+    inputs:
+      recovery_preset:
+        description: Recovery manifest preset (select 'custom' to use custom URL/branch below)
+        required: true
+        default: twrp-12.1
+        type: choice
+        options:
+          - twrp-12.1
+          - twrp-11
+          - orangefox-12.1
+          - shrp-12.1
+          - pbrp-12.1
+          - custom
+      manifest_url:
+        description: "Custom recovery manifest URL (overrides preset when set)"
+        required: false
+        default: ""
+        type: string
+      manifest_branch:
+        description: "Custom recovery manifest branch (overrides preset when set)"
+        required: false
+        default: ""
+        type: string
+      recovery_name:
+        description: "Release/artifact name (outputs <recovery_name>-<kernelsha>.img/.zip/.tar)"
+        required: true
+        default: TWRP-a12s
+        type: string
+      device_codename:
+        description: "Device codename under device/<vendor>/<codename>"
+        required: true
+        default: a12s
+        type: string
+      device_vendor:
+        description: "Device vendor under device/<vendor>/<codename>"
+        required: true
+        default: samsung
+        type: string
+      lunch_prefix:
+        description: "Lunch product prefix ('auto' resolves from preset)"
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - twrp
+          - omni
+          - ofox
+          - shrp
+          - pbrp
+          - lineage
+      build_target:
+        description: "Make target to compile"
+        required: true
+        default: recoveryimage
+        type: choice
+        options:
+          - recoveryimage
+          - bootimage
+          - vendorbootimage
+          - adbd
+      build_variant:
+        description: "Lunch build variant"
+        required: true
+        default: eng
+        type: choice
+        options:
+          - eng
+          - userdebug
+          - user
+      kernel_repo:
+        description: "Kernel git repository URL (defaults to latest a12s-dev exynos850)"
+        required: true
+        default: https://github.com/a12s-dev/android_kernel_samsung_exynos850.git
+        type: string
+      kernel_branch:
+        description: "Kernel branch, tag, or commit SHA"
+        required: true
+        default: android-17
+        type: string
+      kernel_defconfig:
+        description: "Kernel defconfig + optional config fragments (space-separated)"
+        required: true
+        default: exynos850-a12snsxx_defconfig
+        type: string
+      kernel_clang_source:
+        description: "Kernel compiler toolchain"
+        required: true
+        default: system-clang-18
+        type: choice
+        options:
+          - system-clang-18
+          - aosp-clang
+      maintainer:
+        description: "Maintainer name (leave blank to auto-use your GitHub username)"
+        required: false
+        default: ""
+        type: string
+      extra_build_flags:
+        description: "Extra KEY=VAL build env exports (space-separated, optional)"
+        required: false
+        default: ""
+        type: string
+      custom_banner_subtitle:
+        description: "Subtitle line stamped into the AnyKernel3 custom banner"
+        required: false
+        default: Exynos 850 (a12s / m12 / f12)
+        type: string
+      package_ak3_zip:
+        description: "Build AnyKernel3 flashable zip with custom banner"
+        required: false
+        default: true
+        type: boolean
+      package_odin_tar:
+        description: "Build Odin AP-flashable .tar"
+        required: false
+        default: true
+        type: boolean
+      upload_release:
+        description: "Upload outputs + SHA-256 checksums to a GitHub Release"
+        required: false
+        default: true
+        type: boolean
+      release_tag:
+        description: "GitHub Release tag (blank -> <recovery_name>-<date>-<kernelsha>)"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as a prerelease"
+        required: false
+        default: true
+        type: boolean
+      clean_cache:
+        description: "Bypass apt, ccache, and AnyKernel3 caches for a cold build"
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: recovery-build-${{ inputs.device_codename }}-${{ inputs.recovery_preset }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan build & resolve refs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      manifest_url: ${{ steps.resolve.outputs.manifest_url }}
+      manifest_branch: ${{ steps.resolve.outputs.manifest_branch }}
+      lunch_prefix: ${{ steps.resolve.outputs.lunch_prefix }}
+      maintainer: ${{ steps.resolve.outputs.maintainer }}
+      safe_name: ${{ steps.resolve.outputs.safe_name }}
+      kernel_sha: ${{ steps.resolve.outputs.kernel_sha }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      build_date: ${{ steps.resolve.outputs.build_date }}
+      build_ts: ${{ steps.resolve.outputs.build_ts }}
+      cache_salt: ${{ steps.resolve.outputs.cache_salt }}
+      apt_bucket: ${{ steps.resolve.outputs.apt_bucket }}
+      tree_hash: ${{ steps.resolve.outputs.tree_hash }}
+      ak3_sha: ${{ steps.resolve.outputs.ak3_sha }}
+      ak3_arm64_sha: ${{ steps.resolve.outputs.ak3_arm64_sha }}
+    steps:
+      - name: Checkout recoVery metadata
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Resolve manifest, kernel commit, and cache keys
+        id: resolve
+        env:
+          PRESET: ${{ inputs.recovery_preset }}
+          IN_MANIFEST_URL: ${{ inputs.manifest_url }}
+          IN_MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
+          IN_LUNCH_PREFIX: ${{ inputs.lunch_prefix }}
+          IN_RECOVERY_NAME: ${{ inputs.recovery_name }}
+          IN_VENDOR: ${{ inputs.device_vendor }}
+          IN_CODENAME: ${{ inputs.device_codename }}
+          IN_KERNEL_REPO: ${{ inputs.kernel_repo }}
+          IN_KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+          IN_MAINTAINER: ${{ inputs.maintainer }}
+          IN_RELEASE_TAG: ${{ inputs.release_tag }}
+          IN_CLEAN_CACHE: ${{ inputs.clean_cache }}
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+
+          tree_path="device/${IN_VENDOR}/${IN_CODENAME}"
+          if [[ ! -d "$tree_path" ]]; then
+            echo "::error::Device tree not found at ${tree_path} in recoVery."
+            exit 1
+          fi
+
+          case "$PRESET" in
+            twrp-12.1)
+              default_url="https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git"
+              default_branch="twrp-12.1"
+              default_prefix="twrp"
+              ;;
+            twrp-11)
+              default_url="https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git"
+              default_branch="twrp-11"
+              default_prefix="twrp"
+              ;;
+            orangefox-12.1)
+              default_url="https://gitlab.com/OrangeFox/manifest.git"
+              default_branch="fox_12.1"
+              default_prefix="twrp"
+              ;;
+            shrp-12.1)
+              default_url="https://github.com/SHRP/manifest.git"
+              default_branch="shrp_12.1"
+              default_prefix="twrp"
+              ;;
+            pbrp-12.1)
+              default_url="https://github.com/PitchBlackRecoveryProject/manifest_pb.git"
+              default_branch="android-12.1"
+              default_prefix="twrp"
+              ;;
+            custom)
+              default_url=""
+              default_branch=""
+              default_prefix="twrp"
+              ;;
+            *)
+              echo "::error::Unsupported recovery_preset: ${PRESET}"
+              exit 1
+              ;;
+          esac
+
+          manifest_url="${IN_MANIFEST_URL:-$default_url}"
+          manifest_branch="${IN_MANIFEST_BRANCH:-$default_branch}"
+          if [[ -z "$manifest_url" || -z "$manifest_branch" ]]; then
+            echo "::error::manifest_url and manifest_branch are required when recovery_preset is 'custom'."
+            exit 1
+          fi
+
+          if [[ "$IN_LUNCH_PREFIX" == "auto" ]]; then
+            lunch_prefix="$default_prefix"
+          else
+            lunch_prefix="$IN_LUNCH_PREFIX"
+          fi
+
+          maintainer="${IN_MAINTAINER:-$GH_ACTOR}"
+          maintainer="$(echo "$maintainer" | xargs)"
+          safe_name="$(echo "$IN_RECOVERY_NAME" | tr ' /:' '---' | tr -cd 'A-Za-z0-9._-')"
+
+          build_date="$(date -u +%Y%m%d)"
+          build_ts="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          apt_bucket="$(date -u +%Y-%W)"
+
+          kernel_sha="$(git ls-remote "$IN_KERNEL_REPO" "$IN_KERNEL_BRANCH" | head -n 1 | awk '{print substr($1,1,8)}' || true)"
+          if [[ -z "$kernel_sha" ]]; then
+            kernel_sha="${IN_KERNEL_BRANCH:0:8}"
+          fi
+
+          trimmed_tag="$(echo "$IN_RELEASE_TAG" | xargs)"
+          if [[ -n "$trimmed_tag" ]]; then
+            release_tag="$trimmed_tag"
+          else
+            release_tag="${safe_name}-${build_date}-${kernel_sha}"
+          fi
+
+          if [[ "$IN_CLEAN_CACHE" == "true" ]]; then
+            cache_salt="cold-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          else
+            cache_salt="v1"
+          fi
+
+          tree_hash="$(find "$tree_path" scripts anykernel3 -type f 2>/dev/null | sort | xargs -r sha256sum | sha256sum | awk '{print substr($1,1,16)}')"
+          ak3_sha="$(git ls-remote https://github.com/osm0sis/AnyKernel3 HEAD | awk '{print substr($1,1,12)}' || echo "fallback-${build_date}")"
+          ak3_arm64_sha="$(git ls-remote https://github.com/osm0sis/AnyKernel3 refs/heads/arm64-tools | awk '{print substr($1,1,12)}' || echo "fallback-${build_date}")"
+
+          {
+            echo "manifest_url=${manifest_url}"
+            echo "manifest_branch=${manifest_branch}"
+            echo "lunch_prefix=${lunch_prefix}"
+            echo "maintainer=${maintainer}"
+            echo "safe_name=${safe_name}"
+            echo "kernel_sha=${kernel_sha}"
+            echo "release_tag=${release_tag}"
+            echo "build_date=${build_date}"
+            echo "build_ts=${build_ts}"
+            echo "cache_salt=${cache_salt}"
+            echo "apt_bucket=${apt_bucket}"
+            echo "tree_hash=${tree_hash}"
+            echo "ak3_sha=${ak3_sha}"
+            echo "ak3_arm64_sha=${ak3_arm64_sha}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### recoVery Build Plan"
+            echo "| Setting | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Recovery Name** | \`${IN_RECOVERY_NAME}\` (\`${safe_name}-${kernel_sha}\`) |"
+            echo "| **Preset / Manifest** | \`${PRESET}\` — \`${manifest_url}\` @ \`${manifest_branch}\` |"
+            echo "| **Device / Lunch** | \`${tree_path}\` -> \`${lunch_prefix}_${IN_CODENAME}-${{ inputs.build_variant }}\` (\`${{ inputs.build_target }}\`) |"
+            echo "| **Kernel** | \`${IN_KERNEL_REPO}\` @ \`${IN_KERNEL_BRANCH}\` (\`${kernel_sha}\`) |"
+            echo "| **Defconfig** | \`${{ inputs.kernel_defconfig }}\` |"
+            echo "| **Maintainer** | \`${maintainer}\` |"
+            echo "| **Outputs** | \`.img\`, AK3 zip: \`${{ inputs.package_ak3_zip }}\`, Odin tar: \`${{ inputs.package_odin_tar }}\`, Release: \`${{ inputs.upload_release }}\` (\`${release_tag}\`) |"
+            echo "| **Cache Salt** | \`${cache_salt}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ inputs.recovery_name }} (${{ inputs.device_codename }})
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      APT_PACKAGES: >-
+        bc bison build-essential ccache cpio curl file flex gawk git git-lfs
+        gnupg gperf jq libelf-dev liblz4-tool libncurses5-dev libsdl1.2-dev
+        libssl-dev libxml2 libxml2-utils lld llvm clang lzop pigz pngcrush
+        python3 python-is-python3 rsync schedtool squashfs-tools unzip xsltproc
+        xz-utils zip zlib1g-dev zstd
+    steps:
+      - name: Checkout recoVery repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Reclaim disk space & prepare /mnt workspace
+        run: |
+          set -euo pipefail
+          bash scripts/cleanup_disk.sh
+
+          if [[ -d /mnt && -w /mnt ]] || sudo test -d /mnt; then
+            sudo mkdir -p /mnt/recovery-src /mnt/recovery-ccache /mnt/kernel-work
+            sudo chown -R "$(id -u):$(id -g)" /mnt/recovery-src /mnt/recovery-ccache /mnt/kernel-work
+            work_root="/mnt/recovery-src"
+            ccache_dir="/mnt/recovery-ccache"
+            kwork_dir="/mnt/kernel-work"
+          else
+            mkdir -p "${RUNNER_TEMP}/recovery-src" "${HOME}/.ccache" "${RUNNER_TEMP}/kernel-work"
+            work_root="${RUNNER_TEMP}/recovery-src"
+            ccache_dir="${HOME}/.ccache"
+            kwork_dir="${RUNNER_TEMP}/kernel-work"
+          fi
+
+          apt_cache_dir="${RUNNER_TEMP}/apt-cache"
+          mkdir -p "${apt_cache_dir}/partial"
+
+          {
+            echo "RECOVERY_ROOT=${work_root}"
+            echo "CCACHE_DIR=${ccache_dir}"
+            echo "KERNEL_WORK=${kwork_dir}"
+            echo "APT_CACHE_DIR=${apt_cache_dir}"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore apt package cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.APT_CACHE_DIR }}
+          key: apt-rec-ubuntu-24.04-${{ needs.plan.outputs.cache_salt }}-${{ needs.plan.outputs.apt_bucket }}-${{ hashFiles('.github/workflows/build-recovery.yml') }}
+          restore-keys: |
+            apt-rec-ubuntu-24.04-${{ needs.plan.outputs.cache_salt }}-${{ needs.plan.outputs.apt_bucket }}-
+            apt-rec-ubuntu-24.04-${{ needs.plan.outputs.cache_salt }}-
+
+      - name: Install build dependencies & repo tool
+        run: |
+          set -euo pipefail
+          mkdir -p "${APT_CACHE_DIR}/partial"
+          chmod 1777 "${APT_CACHE_DIR}" "${APT_CACHE_DIR}/partial"
+
+          sudo apt-get update -qq
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends \
+            -o Dir::Cache::archives="${APT_CACHE_DIR}" \
+            -o APT::Keep-Downloaded-Packages="true" \
+            -o Dpkg::Options::="--force-confdef" \
+            -o Dpkg::Options::="--force-confold" \
+            $APT_PACKAGES
+
+          sudo rm -rf "${APT_CACHE_DIR}/partial" "${APT_CACHE_DIR}/lock" "${APT_CACHE_DIR}/auxfiles"
+          sudo chown -R "$(id -u):$(id -g)" "${APT_CACHE_DIR}"
+
+          mkdir -p "${HOME}/.local/bin"
+          curl --retry 4 --retry-all-errors -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "${HOME}/.local/bin/repo"
+          chmod +x "${HOME}/.local/bin/repo"
+          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+
+          git config --global user.name "${{ needs.plan.outputs.maintainer }}"
+          git config --global user.email "${{ needs.plan.outputs.maintainer }}@users.noreply.github.com"
+          git config --global color.ui false
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-${{ inputs.device_codename }}-${{ needs.plan.outputs.tree_hash }}-${{ needs.plan.outputs.kernel_sha }}
+          restore-keys: |
+            ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-${{ inputs.device_codename }}-${{ needs.plan.outputs.tree_hash }}-
+            ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-${{ inputs.device_codename }}-
+            ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-
+
+      - name: Configure ccache
+        run: |
+          set -euo pipefail
+          if [[ -x /usr/sbin/update-ccache-symlinks ]]; then
+            sudo /usr/sbin/update-ccache-symlinks
+          fi
+          sudo mkdir -p /usr/lib/ccache
+          for bin in clang clang++ clang-18 clang++-18 gcc g++; do
+            if command -v "/usr/bin/${bin}" >/dev/null 2>&1 && [[ ! -e "/usr/lib/ccache/${bin}" ]]; then
+              sudo ln -sf /usr/bin/ccache "/usr/lib/ccache/${bin}"
+            fi
+          done
+
+          echo "/usr/lib/ccache" >> "$GITHUB_PATH"
+          {
+            echo "USE_CCACHE=1"
+            echo "CCACHE_EXEC=/usr/bin/ccache"
+            echo "CCACHE_COMPRESS=1"
+            echo "CCACHE_COMPRESSION=true"
+            echo "CCACHE_MAXSIZE=3.5G"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_NOHASHDIR=true"
+            echo "CCACHE_SLOPPINESS=time_macros,file_macro,include_file_mtime,include_file_ctime,random_seed"
+          } >> "$GITHUB_ENV"
+
+          CCACHE_DIR="${CCACHE_DIR}" ccache --zero-stats
+          CCACHE_DIR="${CCACHE_DIR}" ccache --set-config=max_size=3.5G
+
+      - name: Restore AnyKernel3 cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ak3-cache
+          key: ak3-rec-${{ needs.plan.outputs.cache_salt }}-${{ needs.plan.outputs.ak3_sha }}-${{ needs.plan.outputs.ak3_arm64_sha }}
+
+      - name: Prepare AnyKernel3 (64-bit tools)
+        run: |
+          set -euo pipefail
+          ak3_cache="${RUNNER_TEMP}/ak3-cache"
+          mkdir -p "$ak3_cache"
+
+          if [[ ! -d "${ak3_cache}/AnyKernel3/.git" || ! -d "${ak3_cache}/AnyKernel3-arm64/.git" ]]; then
+            rm -rf "${ak3_cache}/AnyKernel3" "${ak3_cache}/AnyKernel3-arm64"
+            git clone --depth=1 https://github.com/osm0sis/AnyKernel3 "${ak3_cache}/AnyKernel3"
+            git clone --depth=1 --branch arm64-tools https://github.com/osm0sis/AnyKernel3 "${ak3_cache}/AnyKernel3-arm64"
+          fi
+
+          rm -rf "${RUNNER_TEMP}/ak3-ready"
+          cp -a "${ak3_cache}/AnyKernel3" "${RUNNER_TEMP}/ak3-ready"
+          cp -f "${ak3_cache}/AnyKernel3-arm64/"* "${RUNNER_TEMP}/ak3-ready/tools/"
+
+      - name: Sync recovery manifest
+        env:
+          MANIFEST_URL: ${{ needs.plan.outputs.manifest_url }}
+          MANIFEST_BRANCH: ${{ needs.plan.outputs.manifest_branch }}
+        run: |
+          set -euo pipefail
+          cd "$RECOVERY_ROOT"
+          repo init --depth=1 -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" --git-lfs
+          for attempt in 1 2 3; do
+            if repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune --force-sync -j"$(nproc)"; then
+              break
+            fi
+            echo "::warning::repo sync attempt ${attempt} failed; retrying with -j4..."
+            sleep 5
+            if [[ "$attempt" -eq 3 ]]; then
+              repo sync -c --no-clone-bundle --no-tags --force-sync -j4
+            fi
+          done
+          df -h "$RECOVERY_ROOT"
+
+      - name: Stage device tree & build kernel
+        id: kernel
+        env:
+          DEVICE_VENDOR: ${{ inputs.device_vendor }}
+          DEVICE_CODENAME: ${{ inputs.device_codename }}
+          KERNEL_REPO: ${{ inputs.kernel_repo }}
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+          KERNEL_DEFCONFIG: ${{ inputs.kernel_defconfig }}
+          CLANG_SOURCE: ${{ inputs.kernel_clang_source }}
+        run: |
+          set -euo pipefail
+          dst="${RECOVERY_ROOT}/device/${DEVICE_VENDOR}/${DEVICE_CODENAME}"
+          rm -rf "$dst"
+          mkdir -p "$(dirname "$dst")"
+          cp -a "${GITHUB_WORKSPACE}/device/${DEVICE_VENDOR}/${DEVICE_CODENAME}" "$dst"
+
+          clang_bin=""
+          if [[ "$CLANG_SOURCE" == "aosp-clang" ]]; then
+            aosp_clang="$(find "${RECOVERY_ROOT}/prebuilts/clang/host/linux-x86" -maxdepth 3 -path '*/bin/clang' 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "$aosp_clang" ]]; then
+              clang_bin="$(dirname "$aosp_clang")"
+            fi
+          fi
+
+          DEVICE_TREE_DIR="$dst" \
+          WORK_DIR="$KERNEL_WORK" \
+          META_FILE="${KERNEL_WORK}/kernel_meta.env" \
+          CLANG_BIN="$clang_bin" \
+          bash "${GITHUB_WORKSPACE}/scripts/build_kernel.sh"
+
+          # shellcheck disable=SC1090
+          source "${KERNEL_WORK}/kernel_meta.env"
+          {
+            echo "kernel_short_sha=${KERNEL_SHORT_SHA}"
+            echo "kernel_full_sha=${KERNEL_FULL_SHA}"
+            echo "kver=${KVER}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Compile recovery image
+        id: compile
+        env:
+          DEVICE_VENDOR: ${{ inputs.device_vendor }}
+          DEVICE_CODENAME: ${{ inputs.device_codename }}
+          LUNCH_PREFIX: ${{ needs.plan.outputs.lunch_prefix }}
+          BUILD_VARIANT: ${{ inputs.build_variant }}
+          BUILD_TARGET: ${{ inputs.build_target }}
+          MAINTAINER: ${{ needs.plan.outputs.maintainer }}
+          RECOVERY_NAME: ${{ inputs.recovery_name }}
+          EXTRA_BUILD_FLAGS: ${{ inputs.extra_build_flags }}
+        run: |
+          set -euo pipefail
+          start_epoch="$(date +%s)"
+          dst="${RECOVERY_ROOT}/device/${DEVICE_VENDOR}/${DEVICE_CODENAME}"
+
+          # shellcheck disable=SC1091
+          source "${GITHUB_WORKSPACE}/scripts/apply_maintainer.sh" "$MAINTAINER" "$dst" "$RECOVERY_NAME"
+
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL=C
+
+          if [[ -n "$EXTRA_BUILD_FLAGS" ]]; then
+            for kv in $EXTRA_BUILD_FLAGS; do
+              if [[ "$kv" == *=* ]]; then
+                export "${kv?}"
+              fi
+            done
+          fi
+
+          cd "$RECOVERY_ROOT"
+          set +u
+          # shellcheck disable=SC1091
+          source build/envsetup.sh
+          lunch "${LUNCH_PREFIX}_${DEVICE_CODENAME}-${BUILD_VARIANT}"
+          mka -j"$(nproc)" "$BUILD_TARGET"
+          set -u
+
+          end_epoch="$(date +%s)"
+          echo "duration=$((end_epoch - start_epoch))" >> "$GITHUB_OUTPUT"
+
+      - name: Package .img, AnyKernel3 .zip, Odin .tar, and SHA-256 sums
+        env:
+          DEVICE_CODENAME: ${{ inputs.device_codename }}
+          BUILD_TARGET: ${{ inputs.build_target }}
+          RECOVERY_NAME: ${{ inputs.recovery_name }}
+          KERNEL_SHORT_SHA: ${{ steps.kernel.outputs.kernel_short_sha }}
+          KVER: ${{ steps.kernel.outputs.kver }}
+          MAINTAINER: ${{ needs.plan.outputs.maintainer }}
+          BANNER_SUBTITLE: ${{ inputs.custom_banner_subtitle }}
+          PACKAGE_AK3_ZIP: ${{ inputs.package_ak3_zip }}
+          PACKAGE_ODIN_TAR: ${{ inputs.package_odin_tar }}
+        run: |
+          set -euo pipefail
+          out_prod="${RECOVERY_ROOT}/out/target/product/${DEVICE_CODENAME}"
+          case "$BUILD_TARGET" in
+            recoveryimage)   raw_img="${out_prod}/recovery.img" ;;
+            bootimage)       raw_img="${out_prod}/boot.img" ;;
+            vendorbootimage) raw_img="${out_prod}/vendor_boot.img" ;;
+            *)               raw_img="${out_prod}/recovery.img" ;;
+          esac
+
+          RAW_IMG="$raw_img" \
+          OUT_DIR="${GITHUB_WORKSPACE}/dist" \
+          AK3_TEMPLATE_DIR="${RUNNER_TEMP}/ak3-ready" \
+          AK3_OVERLAY_DIR="${GITHUB_WORKSPACE}/anykernel3" \
+          bash "${GITHUB_WORKSPACE}/scripts/package_artifacts.sh"
+
+          mkdir -p "${GITHUB_WORKSPACE}/build-meta"
+          {
+            echo "KERNEL_SHORT_SHA=${KERNEL_SHORT_SHA}"
+            echo "KERNEL_FULL_SHA=${{ steps.kernel.outputs.kernel_full_sha }}"
+            echo "KVER=${KVER}"
+            echo "DURATION=${{ steps.compile.outputs.duration }}"
+          } > "${GITHUB_WORKSPACE}/build-meta/meta.env"
+
+      - name: Report ccache & build metrics
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "### Build Metrics"
+            echo "- **Compile duration:** ${{ steps.compile.outputs.duration }}s"
+            echo "- **Kernel:** \`Linux ${{ steps.kernel.outputs.kver }}\` (\`${{ steps.kernel.outputs.kernel_short_sha }}\`)"
+            echo ""
+            echo "#### ccache statistics"
+            echo '```text'
+            ccache -s || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload recovery build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.plan.outputs.safe_name }}-${{ steps.kernel.outputs.kernel_short_sha }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      - name: Upload build metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: recovery-build-meta
+          path: build-meta/meta.env
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: [plan, build]
+    if: inputs.upload_release == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download recovery artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ needs.plan.outputs.safe_name }}-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download build metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: recovery-build-meta
+          path: build-meta
+
+      - name: Verify SHA256SUMS.txt & build release notes
+        id: notes
+        env:
+          RECOVERY_NAME: ${{ inputs.recovery_name }}
+          PRESET: ${{ inputs.recovery_preset }}
+          MANIFEST_URL: ${{ needs.plan.outputs.manifest_url }}
+          MANIFEST_BRANCH: ${{ needs.plan.outputs.manifest_branch }}
+          DEVICE_CODENAME: ${{ inputs.device_codename }}
+          KERNEL_REPO: ${{ inputs.kernel_repo }}
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+          KERNEL_DEFCONFIG: ${{ inputs.kernel_defconfig }}
+          MAINTAINER: ${{ needs.plan.outputs.maintainer }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          BUILD_TS: ${{ needs.plan.outputs.build_ts }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source build-meta/meta.env
+
+          (
+            cd dist
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          notes_file="build-meta/RELEASE_NOTES.md"
+          {
+            echo "## ${RECOVERY_NAME} (\`${KERNEL_SHORT_SHA}\`)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Device** | \`${DEVICE_CODENAME}\` |"
+            echo "| **Recovery Manifest** | \`${PRESET}\` — \`${MANIFEST_URL}\` @ \`${MANIFEST_BRANCH}\` |"
+            echo "| **Kernel** | \`Linux ${KVER}\` — \`${KERNEL_REPO}\` @ \`${KERNEL_BRANCH}\` (\`${KERNEL_SHORT_SHA}\`) |"
+            echo "| **Defconfig** | \`${KERNEL_DEFCONFIG}\` |"
+            echo "| **Maintainer** | \`${MAINTAINER}\` |"
+            echo "| **Built** | ${BUILD_TS} (${DURATION}s) |"
+            echo ""
+            echo "### Artifacts & SHA-256 Checksums"
+            echo ""
+            echo "| File | Size | SHA-256 |"
+            echo "| :--- | ---: | :--- |"
+            shopt -s nullglob
+            for f in dist/*.img dist/*.zip dist/*.tar; do
+              [[ -f "$f" ]] || continue
+              fname="$(basename "$f")"
+              fsize="$(du -h "$f" | cut -f1)"
+              fhash="$(sha256sum "$f" | awk '{print $1}')"
+              echo "| \`${fname}\` | ${fsize} | \`${fhash}\` |"
+            done
+            echo ""
+            echo "### Flashing"
+            echo ""
+            echo "1. **AnyKernel3 zip (\`*-AK3.zip\`):** Flash from an existing custom recovery to update the \`recovery\` partition in place."
+            echo "2. **Raw image (\`*.img\`):** Flash to \`recovery\` in custom recovery or via \`heimdall flash --RECOVERY <file>.img\`."
+            echo "3. **Odin (\`*.tar\`):** Flash in Odin's **AP** slot (with patched \`vbmeta\` if coming from stock)."
+            echo "4. **Verify:** Check downloads against \`SHA256SUMS.txt\` or per-file \`.sha256\` files."
+          } > "$notes_file"
+
+          cat "$notes_file" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest build provenance (SLSA)
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.img
+            dist/*.zip
+            dist/*.tar
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        id: gh-release
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.plan.outputs.release_tag }}
+          name: "${{ inputs.recovery_name }} (${{ needs.plan.outputs.kernel_sha }})"
+          prerelease: ${{ inputs.prerelease }}
+          make_latest: ${{ !inputs.prerelease }}
+          body_path: build-meta/RELEASE_NOTES.md
+          fail_on_unmatched_files: true
+          files: |
+            dist/*
+
+      - name: Fallback release publish via gh CLI
+        if: steps.gh-release.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.release_tag }}
+          TITLE: "${{ inputs.recovery_name }} (${{ needs.plan.outputs.kernel_sha }})"
+          IS_PRE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          pre_flag=()
+          if [[ "$IS_PRE" == "true" ]]; then
+            pre_flag+=(--prerelease)
+          fi
+          for attempt in 1 2 3; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release edit "$TAG" --title "$TITLE" --notes-file build-meta/RELEASE_NOTES.md "${pre_flag[@]}"
+              gh release upload "$TAG" dist/* --clobber && break
+            else
+              gh release create "$TAG" dist/* --title "$TITLE" --notes-file build-meta/RELEASE_NOTES.md "${pre_flag[@]}" && break
+            fi
+            sleep 5
+          done

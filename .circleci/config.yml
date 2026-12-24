@@ -1,0 +1,326 @@
+version: 2.1
+
+parameters:
+  recovery_preset:
+    type: enum
+    default: twrp-12.1
+    enum: ["twrp-12.1", "twrp-11", "orangefox-12.1", "shrp-12.1", "pbrp-12.1", "custom"]
+  manifest_url:
+    type: string
+    default: ""
+  manifest_branch:
+    type: string
+    default: ""
+  recovery_name:
+    type: string
+    default: "TWRP-a12s"
+  device_codename:
+    type: string
+    default: "a12s"
+  device_vendor:
+    type: string
+    default: "samsung"
+  lunch_prefix:
+    type: enum
+    default: auto
+    enum: ["auto", "twrp", "omni", "ofox", "shrp", "pbrp", "lineage"]
+  build_target:
+    type: enum
+    default: recoveryimage
+    enum: ["recoveryimage", "bootimage", "vendorbootimage", "adbd"]
+  build_variant:
+    type: enum
+    default: eng
+    enum: ["eng", "userdebug", "user"]
+  kernel_repo:
+    type: string
+    default: "https://github.com/a12s-dev/android_kernel_samsung_exynos850.git"
+  kernel_branch:
+    type: string
+    default: "android-17"
+  kernel_defconfig:
+    type: string
+    default: "exynos850-a12snsxx_defconfig"
+  maintainer:
+    type: string
+    default: ""
+  extra_build_flags:
+    type: string
+    default: ""
+  custom_banner_subtitle:
+    type: string
+    default: "Exynos 850 (a12s / m12 / f12)"
+  package_ak3_zip:
+    type: boolean
+    default: true
+  package_odin_tar:
+    type: boolean
+    default: true
+  upload_release:
+    type: boolean
+    default: false
+  release_tag:
+    type: string
+    default: ""
+  prerelease:
+    type: boolean
+    default: true
+  clean_cache:
+    type: boolean
+    default: false
+  resource_class:
+    type: enum
+    default: large
+    enum: ["medium", "large"]
+
+jobs:
+  build_recovery:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: << pipeline.parameters.resource_class >>
+    environment:
+      DEBIAN_FRONTEND: noninteractive
+      USE_CCACHE: "1"
+      CCACHE_EXEC: /usr/bin/ccache
+      CCACHE_COMPRESS: "1"
+      CCACHE_MAXSIZE: "3.5G"
+      ALLOW_MISSING_DEPENDENCIES: "true"
+      LC_ALL: C
+    steps:
+      - checkout
+
+      - run:
+          name: Resolve build parameters & cache keys
+          command: |
+            set -euo pipefail
+            preset="<< pipeline.parameters.recovery_preset >>"
+            case "$preset" in
+              twrp-12.1)      def_url="https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git"; def_br="twrp-12.1"; def_pfx="twrp" ;;
+              twrp-11)        def_url="https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git"; def_br="twrp-11"; def_pfx="twrp" ;;
+              orangefox-12.1) def_url="https://gitlab.com/OrangeFox/manifest.git"; def_br="fox_12.1"; def_pfx="twrp" ;;
+              shrp-12.1)      def_url="https://github.com/SHRP/manifest.git"; def_br="shrp_12.1"; def_pfx="twrp" ;;
+              pbrp-12.1)      def_url="https://github.com/PitchBlackRecoveryProject/manifest_pb.git"; def_br="android-12.1"; def_pfx="twrp" ;;
+              custom)         def_url=""; def_br=""; def_pfx="twrp" ;;
+            esac
+
+            m_url="<< pipeline.parameters.manifest_url >>"
+            m_br="<< pipeline.parameters.manifest_branch >>"
+            m_url="${m_url:-$def_url}"
+            m_br="${m_br:-$def_br}"
+            if [[ -z "$m_url" || -z "$m_br" ]]; then
+              echo "manifest_url and manifest_branch are required for custom preset" >&2
+              exit 1
+            fi
+
+            pfx="<< pipeline.parameters.lunch_prefix >>"
+            [[ "$pfx" == "auto" ]] && pfx="$def_pfx"
+
+            maint="<< pipeline.parameters.maintainer >>"
+            maint="${maint:-${CIRCLE_USERNAME:-varifocal}}"
+
+            {
+              echo "export MANIFEST_URL='${m_url}'"
+              echo "export MANIFEST_BRANCH='${m_br}'"
+              echo "export LUNCH_PREFIX='${pfx}'"
+              echo "export MAINTAINER='${maint}'"
+              echo "export RECOVERY_ROOT='${HOME}/recovery-src'"
+              echo "export KERNEL_WORK='${HOME}/kernel-work'"
+              echo "export CCACHE_DIR='${HOME}/.ccache'"
+              echo "export AK3_CACHE='${HOME}/.ak3-cache'"
+            } >> "$BASH_ENV"
+
+      - run:
+          name: Reclaim disk & provision swap if needed
+          command: bash scripts/cleanup_disk.sh
+
+      - restore_cache:
+          keys:
+            - ccache-rec-v1-<< pipeline.parameters.recovery_preset >>-<< pipeline.parameters.device_codename >>-{{ checksum "device/samsung/a12s/BoardConfig.mk" }}
+            - ccache-rec-v1-<< pipeline.parameters.recovery_preset >>-<< pipeline.parameters.device_codename >>-
+            - ccache-rec-v1-<< pipeline.parameters.recovery_preset >>-
+
+      - restore_cache:
+          keys:
+            - ak3-rec-v1-
+
+      - run:
+          name: Install dependencies, repo tool, and ccache
+          command: |
+            set -euo pipefail
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends \
+              bc bison build-essential ccache cpio curl file flex gawk git git-lfs \
+              gnupg gperf jq libelf-dev liblz4-tool libncurses5-dev libsdl1.2-dev \
+              libssl-dev libxml2 libxml2-utils lld llvm clang lzop pigz pngcrush \
+              python3 python-is-python3 rsync schedtool squashfs-tools unzip xsltproc \
+              xz-utils zip zlib1g-dev zstd gh
+
+            mkdir -p "${HOME}/.local/bin" "$RECOVERY_ROOT" "$KERNEL_WORK" "$CCACHE_DIR" "$AK3_CACHE"
+            curl --retry 4 --retry-all-errors -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "${HOME}/.local/bin/repo"
+            chmod +x "${HOME}/.local/bin/repo"
+            echo 'export PATH="${HOME}/.local/bin:/usr/lib/ccache:${PATH}"' >> "$BASH_ENV"
+
+            if [[ -x /usr/sbin/update-ccache-symlinks ]]; then
+              sudo /usr/sbin/update-ccache-symlinks
+            fi
+            sudo mkdir -p /usr/lib/ccache
+            for bin in clang clang++ clang-18 clang++-18 gcc g++; do
+              if command -v "/usr/bin/${bin}" >/dev/null 2>&1 && [[ ! -e "/usr/lib/ccache/${bin}" ]]; then
+                sudo ln -sf /usr/bin/ccache "/usr/lib/ccache/${bin}"
+              fi
+            done
+
+            if [[ "<< pipeline.parameters.clean_cache >>" == "true" ]]; then
+              rm -rf "${CCACHE_DIR:?}"/* "${AK3_CACHE:?}"/*
+            fi
+            ccache --zero-stats
+            ccache --set-config=max_size=3.5G
+
+            git config --global user.name "$MAINTAINER"
+            git config --global user.email "${MAINTAINER}@users.noreply.github.com"
+            git config --global color.ui false
+
+      - run:
+          name: Prepare AnyKernel3 (64-bit tools)
+          command: |
+            set -euo pipefail
+            if [[ ! -d "${AK3_CACHE}/AnyKernel3/.git" || ! -d "${AK3_CACHE}/AnyKernel3-arm64/.git" ]]; then
+              rm -rf "${AK3_CACHE}/AnyKernel3" "${AK3_CACHE}/AnyKernel3-arm64"
+              git clone --depth=1 https://github.com/osm0sis/AnyKernel3 "${AK3_CACHE}/AnyKernel3"
+              git clone --depth=1 --branch arm64-tools https://github.com/osm0sis/AnyKernel3 "${AK3_CACHE}/AnyKernel3-arm64"
+            fi
+            rm -rf "${HOME}/ak3-ready"
+            cp -a "${AK3_CACHE}/AnyKernel3" "${HOME}/ak3-ready"
+            cp -f "${AK3_CACHE}/AnyKernel3-arm64/"* "${HOME}/ak3-ready/tools/"
+
+      - run:
+          name: Sync recovery manifest
+          no_output_timeout: 45m
+          command: |
+            set -euo pipefail
+            cd "$RECOVERY_ROOT"
+            repo init --depth=1 -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" --git-lfs
+            repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune --force-sync -j"$(nproc)"
+
+      - run:
+          name: Stage device tree & build kernel
+          no_output_timeout: 30m
+          command: |
+            set -euo pipefail
+            vendor="<< pipeline.parameters.device_vendor >>"
+            codename="<< pipeline.parameters.device_codename >>"
+            dst="${RECOVERY_ROOT}/device/${vendor}/${codename}"
+            rm -rf "$dst"
+            mkdir -p "$(dirname "$dst")"
+            cp -a "${PWD}/device/${vendor}/${codename}" "$dst"
+
+            KERNEL_REPO="<< pipeline.parameters.kernel_repo >>" \
+            KERNEL_BRANCH="<< pipeline.parameters.kernel_branch >>" \
+            KERNEL_DEFCONFIG="<< pipeline.parameters.kernel_defconfig >>" \
+            DEVICE_TREE_DIR="$dst" \
+            WORK_DIR="$KERNEL_WORK" \
+            META_FILE="${KERNEL_WORK}/kernel_meta.env" \
+            bash "${PWD}/scripts/build_kernel.sh"
+
+      - run:
+          name: Compile recovery image
+          no_output_timeout: 90m
+          command: |
+            set -euo pipefail
+            vendor="<< pipeline.parameters.device_vendor >>"
+            codename="<< pipeline.parameters.device_codename >>"
+            dst="${RECOVERY_ROOT}/device/${vendor}/${codename}"
+
+            source "${PWD}/scripts/apply_maintainer.sh" "$MAINTAINER" "$dst" "<< pipeline.parameters.recovery_name >>"
+
+            extra="<< pipeline.parameters.extra_build_flags >>"
+            if [[ -n "$extra" ]]; then
+              for kv in $extra; do
+                [[ "$kv" == *=* ]] && export "${kv?}"
+              done
+            fi
+
+            cd "$RECOVERY_ROOT"
+            set +u
+            source build/envsetup.sh
+            lunch "${LUNCH_PREFIX}_${codename}-<< pipeline.parameters.build_variant >>"
+            mka -j"$(nproc)" "<< pipeline.parameters.build_target >>"
+            set -u
+
+      - run:
+          name: Package .img, AnyKernel3 .zip, Odin .tar, and SHA-256 sums
+          command: |
+            set -euo pipefail
+            source "${KERNEL_WORK}/kernel_meta.env"
+            codename="<< pipeline.parameters.device_codename >>"
+            target="<< pipeline.parameters.build_target >>"
+            out_prod="${RECOVERY_ROOT}/out/target/product/${codename}"
+            case "$target" in
+              recoveryimage)   raw_img="${out_prod}/recovery.img" ;;
+              bootimage)       raw_img="${out_prod}/boot.img" ;;
+              vendorbootimage) raw_img="${out_prod}/vendor_boot.img" ;;
+              *)               raw_img="${out_prod}/recovery.img" ;;
+            esac
+
+            RAW_IMG="$raw_img" \
+            OUT_DIR="${PWD}/dist" \
+            RECOVERY_NAME="<< pipeline.parameters.recovery_name >>" \
+            KERNEL_SHORT_SHA="$KERNEL_SHORT_SHA" \
+            KVER="$KVER" \
+            MAINTAINER="$MAINTAINER" \
+            BANNER_SUBTITLE="<< pipeline.parameters.custom_banner_subtitle >>" \
+            AK3_TEMPLATE_DIR="${HOME}/ak3-ready" \
+            AK3_OVERLAY_DIR="${PWD}/anykernel3" \
+            PACKAGE_AK3_ZIP="<< pipeline.parameters.package_ak3_zip >>" \
+            PACKAGE_ODIN_TAR="<< pipeline.parameters.package_odin_tar >>" \
+            bash "${PWD}/scripts/package_artifacts.sh"
+
+            ccache -s || true
+
+      - save_cache:
+          key: ccache-rec-v1-<< pipeline.parameters.recovery_preset >>-<< pipeline.parameters.device_codename >>-{{ checksum "device/samsung/a12s/BoardConfig.mk" }}-{{ .Revision }}
+          paths:
+            - ~/.ccache
+
+      - save_cache:
+          key: ak3-rec-v1-{{ .Revision }}
+          paths:
+            - ~/.ak3-cache
+
+      - store_artifacts:
+          path: dist
+          destination: recovery-artifacts
+
+      - when:
+          condition: << pipeline.parameters.upload_release >>
+          steps:
+            - run:
+                name: Publish GitHub Release (requires GH_TOKEN env var)
+                command: |
+                  set -euo pipefail
+                  if [[ -z "${GH_TOKEN:-}" ]]; then
+                    echo "ERROR: GH_TOKEN is not set in CircleCI project environment variables." >&2
+                    exit 1
+                  fi
+                  source "${KERNEL_WORK}/kernel_meta.env"
+                  rec_name="<< pipeline.parameters.recovery_name >>"
+                  safe_name="$(echo "$rec_name" | tr ' /:' '---' | tr -cd 'A-Za-z0-9._-')"
+                  tag="<< pipeline.parameters.release_tag >>"
+                  tag="${tag:-${safe_name}-$(date -u +%Y%m%d)-${KERNEL_SHORT_SHA}}"
+                  title="${rec_name} (${KERNEL_SHORT_SHA})"
+                  pre_flag=()
+                  [[ "<< pipeline.parameters.prerelease >>" == "true" ]] && pre_flag+=(--prerelease)
+
+                  gh release create "$tag" dist/* \
+                    --repo "${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}" \
+                    --title "$title" \
+                    --notes "Built on CircleCI by \`${MAINTAINER}\` — kernel \`Linux ${KVER}\` (\`${KERNEL_SHORT_SHA}\`)." \
+                    "${pre_flag[@]}" || \
+                  gh release upload "$tag" dist/* \
+                    --repo "${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}" \
+                    --clobber
+
+workflows:
+  build_recovery_workflow:
+    jobs:
+      - build_recovery

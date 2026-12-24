@@ -1,0 +1,11 @@
+                     __     __
+  _ __ ___  ___ ___  \ \   / /__ _ __ _   _
+ | '__/ _ \/ __/ _ \  \ \ / / _ \ '__| | | |
+ | | |  __/ (_| (_) |  \ V /  __/ |  | |_| |
+ |_|  \___|\___\___/    \_/ \___|_|   \__, |
+                                      |___/
+  Recovery  : @RECOVERY_NAME@
+  Kernel    : @KERNEL_INFO@
+  Device    : @BANNER_SUBTITLE@
+  Maintainer: @MAINTAINER@
+  Built     : @BUILD_DATE@
