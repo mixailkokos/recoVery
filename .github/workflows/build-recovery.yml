@@ -303,13 +303,13 @@ jobs:
             dev_recovery_name="${IN_RECOVERY_NAME}-${dev}"
           fi
 
-          if [[ "$IN_DEFCONFIG" == "auto" \vert{}\vert{} -z "$IN_DEFCONFIG" ]]; then
+          if [[ "$IN_DEFCONFIG" == "auto" || -z "$IN_DEFCONFIG" ]]; then
             dev_defconfig="exynos850-a12snsxx_defconfig"
           else
             dev_defconfig="$IN_DEFCONFIG"
           fi
 
-          if [[ "$IN_SUBTITLE" == "auto" \vert{}\vert{} -z "$IN_SUBTITLE" ]]; then
+          if [[ "$IN_SUBTITLE" == "auto" || -z "$IN_SUBTITLE" ]]; then
             case "$dev" in
               a12s) dev_subtitle="Samsung Galaxy A12s (Exynos 850)" ;;
               m12)  dev_subtitle="Samsung Galaxy M12 / F12 (Exynos 850)" ;;
@@ -439,7 +439,7 @@ jobs:
           ak3_cache="${RUNNER_TEMP}/ak3-cache"
           mkdir -p "$ak3_cache"
 
-          if [[ ! -d "${ak3_cache}/AnyKernel3/.git" \vert{}\vert{} ! -d "${ak3_cache}/AnyKernel3-arm64/.git" ]]; then
+          if [[ ! -d "${ak3_cache}/AnyKernel3/.git" || ! -d "${ak3_cache}/AnyKernel3-arm64/.git" ]]; then
             rm -rf "${ak3_cache}/AnyKernel3" "${ak3_cache}/AnyKernel3-arm64"
             git clone --depth=1 https://github.com/osm0sis/AnyKernel3 "${ak3_cache}/AnyKernel3"
             git clone --depth=1 --branch arm64-tools https://github.com/osm0sis/AnyKernel3 "${ak3_cache}/AnyKernel3-arm64"
