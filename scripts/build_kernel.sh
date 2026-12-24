@@ -136,7 +136,8 @@ if [[ -z "$MKDTBOIMG" ]]; then
 fi
 
 DTB_CFG="${DEVICE_TREE_DIR}/configs/kernel/exynos850.cfg"
-DTBO_CFG="${DEVICE_TREE_DIR}/configs/kernel/a12s.cfg"
+DEVICE_CODENAME="${DEVICE_CODENAME:-$(basename "$DEVICE_TREE_DIR")}"
+DTBO_CFG="${DEVICE_TREE_DIR}/configs/kernel/${DEVICE_CODENAME}.cfg"
 DTS_OUT="${KOBJ}/arch/arm64/boot/dts/exynos"
 
 if [[ -f "$DTB_CFG" && -d "$DTS_OUT" ]]; then

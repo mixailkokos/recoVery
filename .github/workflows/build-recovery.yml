@@ -3,6 +3,15 @@ name: Build Custom Recovery (recoVery)
 on:
   workflow_dispatch:
     inputs:
+      device_target:
+        description: "Device build flow to run (a12s, m12, or both in parallel)"
+        required: true
+        default: a12s
+        type: choice
+        options:
+          - a12s
+          - m12
+          - both
       recovery_preset:
         description: Recovery manifest preset (select 'custom' to use custom URL/branch below)
         required: true
@@ -26,17 +35,12 @@ on:
         default: ""
         type: string
       recovery_name:
-        description: "Release/artifact name (outputs <recovery_name>-<kernelsha>.img/.zip/.tar)"
+        description: "Release/artifact prefix (outputs <recovery_name>-<device>-<kernelsha>.img/.zip/.tar)"
         required: true
-        default: TWRP-a12s
-        type: string
-      device_codename:
-        description: "Device codename under device/<vendor>/<codename>"
-        required: true
-        default: a12s
+        default: TWRP
         type: string
       device_vendor:
-        description: "Device vendor under device/<vendor>/<codename>"
+        description: "Device vendor under device/<vendor>/<device>"
         required: true
         default: samsung
         type: string
@@ -83,9 +87,9 @@ on:
         default: android-17
         type: string
       kernel_defconfig:
-        description: "Kernel defconfig + optional config fragments (space-separated)"
+        description: "Kernel defconfig + optional fragments ('auto' -> exynos850-a12snsxx_defconfig)"
         required: true
-        default: exynos850-a12snsxx_defconfig
+        default: auto
         type: string
       kernel_clang_source:
         description: "Kernel compiler toolchain"
@@ -106,9 +110,9 @@ on:
         default: ""
         type: string
       custom_banner_subtitle:
-        description: "Subtitle line stamped into the AnyKernel3 custom banner"
+        description: "AnyKernel3 banner subtitle ('auto' sets per-device Exynos 850 label)"
         required: false
-        default: Exynos 850 (a12s / m12 / f12)
+        default: auto
         type: string
       package_ak3_zip:
         description: "Build AnyKernel3 flashable zip with custom banner"
@@ -126,7 +130,7 @@ on:
         default: true
         type: boolean
       release_tag:
-        description: "GitHub Release tag (blank -> <recovery_name>-<date>-<kernelsha>)"
+        description: "GitHub Release tag (blank -> <recovery_name>-<target>-<date>-<kernelsha>)"
         required: false
         default: ""
         type: string
@@ -144,7 +148,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: recovery-build-${{ inputs.device_codename }}-${{ inputs.recovery_preset }}
+  group: recovery-build-${{ inputs.device_target }}-${{ inputs.recovery_preset }}
   cancel-in-progress: false
 
 jobs:
@@ -155,6 +159,7 @@ jobs:
     permissions:
       contents: read
     outputs:
+      devices_json: ${{ steps.resolve.outputs.devices_json }}
       manifest_url: ${{ steps.resolve.outputs.manifest_url }}
       manifest_branch: ${{ steps.resolve.outputs.manifest_branch }}
       lunch_prefix: ${{ steps.resolve.outputs.lunch_prefix }}
@@ -175,16 +180,16 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Resolve manifest, kernel commit, and cache keys
+      - name: Resolve device matrix, manifest, kernel commit, and cache keys
         id: resolve
         env:
+          DEVICE_TARGET: ${{ inputs.device_target }}
           PRESET: ${{ inputs.recovery_preset }}
           IN_MANIFEST_URL: ${{ inputs.manifest_url }}
           IN_MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
           IN_LUNCH_PREFIX: ${{ inputs.lunch_prefix }}
           IN_RECOVERY_NAME: ${{ inputs.recovery_name }}
           IN_VENDOR: ${{ inputs.device_vendor }}
-          IN_CODENAME: ${{ inputs.device_codename }}
           IN_KERNEL_REPO: ${{ inputs.kernel_repo }}
           IN_KERNEL_BRANCH: ${{ inputs.kernel_branch }}
           IN_MAINTAINER: ${{ inputs.maintainer }}
@@ -194,11 +199,22 @@ jobs:
         run: |
           set -euo pipefail
 
-          tree_path="device/${IN_VENDOR}/${IN_CODENAME}"
-          if [[ ! -d "$tree_path" ]]; then
-            echo "::error::Device tree not found at ${tree_path} in recoVery."
-            exit 1
-          fi
+          case "$DEVICE_TARGET" in
+            a12s) devices_json='["a12s"]'; dev_list=(a12s) ;;
+            m12)  devices_json='["m12"]';  dev_list=(m12) ;;
+            both) devices_json='["a12s","m12"]'; dev_list=(a12s m12) ;;
+            *)
+              echo "::error::Unsupported device_target: ${DEVICE_TARGET}"
+              exit 1
+              ;;
+          esac
+
+          for dev in "${dev_list[@]}"; do
+            if [[ ! -d "device/${IN_VENDOR}/${dev}" ]]; then
+              echo "::error::Device tree not found at device/${IN_VENDOR}/${dev} in recoVery."
+              exit 1
+            fi
+          done
 
           case "$PRESET" in
             twrp-12.1)
@@ -267,7 +283,7 @@ jobs:
           if [[ -n "$trimmed_tag" ]]; then
             release_tag="$trimmed_tag"
           else
-            release_tag="${safe_name}-${build_date}-${kernel_sha}"
+            release_tag="${safe_name}-${DEVICE_TARGET}-${build_date}-${kernel_sha}"
           fi
 
           if [[ "$IN_CLEAN_CACHE" == "true" ]]; then
@@ -276,11 +292,12 @@ jobs:
             cache_salt="v1"
           fi
 
-          tree_hash="$(find "$tree_path" scripts anykernel3 -type f 2>/dev/null | sort | xargs -r sha256sum | sha256sum | awk '{print substr($1,1,16)}')"
+          tree_hash="$(find "device/${IN_VENDOR}" scripts anykernel3 -type f 2>/dev/null | sort | xargs -r sha256sum | sha256sum | awk '{print substr($1,1,16)}')"
           ak3_sha="$(git ls-remote https://github.com/osm0sis/AnyKernel3 HEAD | awk '{print substr($1,1,12)}' || echo "fallback-${build_date}")"
           ak3_arm64_sha="$(git ls-remote https://github.com/osm0sis/AnyKernel3 refs/heads/arm64-tools | awk '{print substr($1,1,12)}' || echo "fallback-${build_date}")"
 
           {
+            echo "devices_json=${devices_json}"
             echo "manifest_url=${manifest_url}"
             echo "manifest_branch=${manifest_branch}"
             echo "lunch_prefix=${lunch_prefix}"
@@ -301,9 +318,10 @@ jobs:
             echo "### recoVery Build Plan"
             echo "| Setting | Value |"
             echo "| :--- | :--- |"
-            echo "| **Recovery Name** | \`${IN_RECOVERY_NAME}\` (\`${safe_name}-${kernel_sha}\`) |"
+            echo "| **Devices** | \`${devices_json}\` |"
+            echo "| **Recovery Name** | \`${IN_RECOVERY_NAME}\` |"
             echo "| **Preset / Manifest** | \`${PRESET}\` — \`${manifest_url}\` @ \`${manifest_branch}\` |"
-            echo "| **Device / Lunch** | \`${tree_path}\` -> \`${lunch_prefix}_${IN_CODENAME}-${{ inputs.build_variant }}\` (\`${{ inputs.build_target }}\`) |"
+            echo "| **Lunch / Target** | \`${lunch_prefix}_<device>-${{ inputs.build_variant }}\` (\`${{ inputs.build_target }}\`) |"
             echo "| **Kernel** | \`${IN_KERNEL_REPO}\` @ \`${IN_KERNEL_BRANCH}\` (\`${kernel_sha}\`) |"
             echo "| **Defconfig** | \`${{ inputs.kernel_defconfig }}\` |"
             echo "| **Maintainer** | \`${maintainer}\` |"
@@ -312,14 +330,19 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   build:
-    name: Build ${{ inputs.recovery_name }} (${{ inputs.device_codename }})
+    name: Build (${{ matrix.device }})
     needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJson(needs.plan.outputs.devices_json) }}
     env:
       DEBIAN_FRONTEND: noninteractive
+      DEVICE_CODENAME: ${{ matrix.device }}
       APT_PACKAGES: >-
         bc bison build-essential ccache cpio curl file flex gawk git git-lfs
         gnupg gperf jq libelf-dev liblz4-tool libncurses5-dev libsdl1.2-dev
@@ -331,6 +354,45 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+
+      - name: Resolve per-device name, defconfig, and banner subtitle
+        id: devcfg
+        env:
+          IN_RECOVERY_NAME: ${{ inputs.recovery_name }}
+          IN_DEFCONFIG: ${{ inputs.kernel_defconfig }}
+          IN_SUBTITLE: ${{ inputs.custom_banner_subtitle }}
+        run: |
+          set -euo pipefail
+          dev="$DEVICE_CODENAME"
+
+          # Append -<device> unless already present in recovery_name
+          if [[ "${IN_RECOVERY_NAME,,}" == *"${dev,,}"* ]]; then
+            dev_recovery_name="$IN_RECOVERY_NAME"
+          else
+            dev_recovery_name="${IN_RECOVERY_NAME}-${dev}"
+          fi
+
+          if [[ "$IN_DEFCONFIG" == "auto" || -z "$IN_DEFCONFIG" ]]; then
+            dev_defconfig="exynos850-a12snsxx_defconfig"
+          else
+            dev_defconfig="$IN_DEFCONFIG"
+          fi
+
+          if [[ "$IN_SUBTITLE" == "auto" || -z "$IN_SUBTITLE" ]]; then
+            case "$dev" in
+              a12s) dev_subtitle="Samsung Galaxy A12s (Exynos 850)" ;;
+              m12)  dev_subtitle="Samsung Galaxy M12 / F12 (Exynos 850)" ;;
+              *)    dev_subtitle="Samsung ${dev} (Exynos 850)" ;;
+            esac
+          else
+            dev_subtitle="$IN_SUBTITLE"
+          fi
+
+          {
+            echo "recovery_name=${dev_recovery_name}"
+            echo "defconfig=${dev_defconfig}"
+            echo "banner_subtitle=${dev_subtitle}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Reclaim disk space & prepare /mnt workspace
         run: |
@@ -396,14 +458,14 @@ jobs:
           git config --global user.email "${{ needs.plan.outputs.maintainer }}@users.noreply.github.com"
           git config --global color.ui false
 
-      - name: Restore ccache
+      - name: Restore ccache (${{ matrix.device }})
         uses: actions/cache@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-${{ inputs.device_codename }}-${{ needs.plan.outputs.tree_hash }}-${{ needs.plan.outputs.kernel_sha }}
+          key: ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-${{ matrix.device }}-${{ needs.plan.outputs.tree_hash }}-${{ needs.plan.outputs.kernel_sha }}
           restore-keys: |
-            ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-${{ inputs.device_codename }}-${{ needs.plan.outputs.tree_hash }}-
-            ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-${{ inputs.device_codename }}-
+            ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-${{ matrix.device }}-${{ needs.plan.outputs.tree_hash }}-
+            ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-${{ matrix.device }}-
             ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-
 
       - name: Configure ccache
@@ -476,14 +538,13 @@ jobs:
           done
           df -h "$RECOVERY_ROOT"
 
-      - name: Stage device tree & build kernel
+      - name: Stage ${{ matrix.device }} device tree & build kernel
         id: kernel
         env:
           DEVICE_VENDOR: ${{ inputs.device_vendor }}
-          DEVICE_CODENAME: ${{ inputs.device_codename }}
           KERNEL_REPO: ${{ inputs.kernel_repo }}
           KERNEL_BRANCH: ${{ inputs.kernel_branch }}
-          KERNEL_DEFCONFIG: ${{ inputs.kernel_defconfig }}
+          KERNEL_DEFCONFIG: ${{ steps.devcfg.outputs.defconfig }}
           CLANG_SOURCE: ${{ inputs.kernel_clang_source }}
         run: |
           set -euo pipefail
@@ -501,6 +562,7 @@ jobs:
           fi
 
           DEVICE_TREE_DIR="$dst" \
+          DEVICE_CODENAME="$DEVICE_CODENAME" \
           WORK_DIR="$KERNEL_WORK" \
           META_FILE="${KERNEL_WORK}/kernel_meta.env" \
           CLANG_BIN="$clang_bin" \
@@ -514,16 +576,15 @@ jobs:
             echo "kver=${KVER}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Compile recovery image
+      - name: Compile recovery image (${{ matrix.device }})
         id: compile
         env:
           DEVICE_VENDOR: ${{ inputs.device_vendor }}
-          DEVICE_CODENAME: ${{ inputs.device_codename }}
           LUNCH_PREFIX: ${{ needs.plan.outputs.lunch_prefix }}
           BUILD_VARIANT: ${{ inputs.build_variant }}
           BUILD_TARGET: ${{ inputs.build_target }}
           MAINTAINER: ${{ needs.plan.outputs.maintainer }}
-          RECOVERY_NAME: ${{ inputs.recovery_name }}
+          RECOVERY_NAME: ${{ steps.devcfg.outputs.recovery_name }}
           EXTRA_BUILD_FLAGS: ${{ inputs.extra_build_flags }}
         run: |
           set -euo pipefail
@@ -555,15 +616,14 @@ jobs:
           end_epoch="$(date +%s)"
           echo "duration=$((end_epoch - start_epoch))" >> "$GITHUB_OUTPUT"
 
-      - name: Package .img, AnyKernel3 .zip, Odin .tar, and SHA-256 sums
+      - name: Package .img, AnyKernel3 .zip, Odin .tar, and SHA-256 sums (${{ matrix.device }})
         env:
-          DEVICE_CODENAME: ${{ inputs.device_codename }}
           BUILD_TARGET: ${{ inputs.build_target }}
-          RECOVERY_NAME: ${{ inputs.recovery_name }}
+          RECOVERY_NAME: ${{ steps.devcfg.outputs.recovery_name }}
           KERNEL_SHORT_SHA: ${{ steps.kernel.outputs.kernel_short_sha }}
           KVER: ${{ steps.kernel.outputs.kver }}
           MAINTAINER: ${{ needs.plan.outputs.maintainer }}
-          BANNER_SUBTITLE: ${{ inputs.custom_banner_subtitle }}
+          BANNER_SUBTITLE: ${{ steps.devcfg.outputs.banner_subtitle }}
           PACKAGE_AK3_ZIP: ${{ inputs.package_ak3_zip }}
           PACKAGE_ODIN_TAR: ${{ inputs.package_odin_tar }}
         run: |
@@ -588,14 +648,15 @@ jobs:
             echo "KERNEL_FULL_SHA=${{ steps.kernel.outputs.kernel_full_sha }}"
             echo "KVER=${KVER}"
             echo "DURATION=${{ steps.compile.outputs.duration }}"
-          } > "${GITHUB_WORKSPACE}/build-meta/meta.env"
+            echo "DEFCONFIG=${{ steps.devcfg.outputs.defconfig }}"
+          } > "${GITHUB_WORKSPACE}/build-meta/meta-${DEVICE_CODENAME}.env"
 
-      - name: Report ccache & build metrics
+      - name: Report ccache & build metrics (${{ matrix.device }})
         if: always()
         run: |
           set -euo pipefail
           {
-            echo "### Build Metrics"
+            echo "### Build Metrics — \`${DEVICE_CODENAME}\`"
             echo "- **Compile duration:** ${{ steps.compile.outputs.duration }}s"
             echo "- **Kernel:** \`Linux ${{ steps.kernel.outputs.kver }}\` (\`${{ steps.kernel.outputs.kernel_short_sha }}\`)"
             echo ""
@@ -605,20 +666,20 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload recovery build artifacts
+      - name: Upload recovery build artifacts (${{ matrix.device }})
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ needs.plan.outputs.safe_name }}-${{ steps.kernel.outputs.kernel_short_sha }}
+          name: recovery-${{ matrix.device }}-${{ steps.kernel.outputs.kernel_short_sha }}
           path: dist/*
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
 
-      - name: Upload build metadata
+      - name: Upload build metadata (${{ matrix.device }})
         uses: actions/upload-artifact@v4
         with:
-          name: recovery-build-meta
-          path: build-meta/meta.env
+          name: recovery-meta-${{ matrix.device }}
+          path: build-meta/*
           if-no-files-found: error
           retention-days: 7
 
@@ -633,61 +694,79 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Download recovery artifacts
+      - name: Download per-device recovery artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: ${{ needs.plan.outputs.safe_name }}-*
-          path: dist
-          merge-multiple: true
+          pattern: recovery-*
+          path: staging
 
       - name: Download build metadata
         uses: actions/download-artifact@v4
         with:
-          name: recovery-build-meta
+          pattern: recovery-meta-*
           path: build-meta
+          merge-multiple: true
 
-      - name: Verify SHA256SUMS.txt & build release notes
+      - name: Merge artifacts, rebuild unified SHA256SUMS.txt & generate release notes
         id: notes
         env:
+          DEVICE_TARGET: ${{ inputs.device_target }}
           RECOVERY_NAME: ${{ inputs.recovery_name }}
           PRESET: ${{ inputs.recovery_preset }}
           MANIFEST_URL: ${{ needs.plan.outputs.manifest_url }}
           MANIFEST_BRANCH: ${{ needs.plan.outputs.manifest_branch }}
-          DEVICE_CODENAME: ${{ inputs.device_codename }}
           KERNEL_REPO: ${{ inputs.kernel_repo }}
           KERNEL_BRANCH: ${{ inputs.kernel_branch }}
-          KERNEL_DEFCONFIG: ${{ inputs.kernel_defconfig }}
           MAINTAINER: ${{ needs.plan.outputs.maintainer }}
           RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
           BUILD_TS: ${{ needs.plan.outputs.build_ts }}
         run: |
           set -euo pipefail
-          # shellcheck disable=SC1091
-          source build-meta/meta.env
+          mkdir -p dist
+          shopt -s nullglob
+
+          for dir in staging/recovery-*; do
+            [[ "$(basename "$dir")" == recovery-meta-* ]] && continue
+            for f in "$dir"/*; do
+              base="$(basename "$f")"
+              [[ "$base" == "SHA256SUMS.txt" ]] && continue
+              cp -f "$f" "dist/${base}"
+            done
+          done
 
           (
             cd dist
+            for s in *.sha256; do
+              sha256sum -c "$s"
+            done
+            find . -maxdepth 1 -type f \
+              ! -name '*.sha256' \
+              ! -name 'SHA256SUMS.txt' \
+              -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
 
+          first_meta="$(ls build-meta/meta-*.env | head -n 1)"
+          # shellcheck disable=SC1090
+          source "$first_meta"
+
           notes_file="build-meta/RELEASE_NOTES.md"
           {
-            echo "## ${RECOVERY_NAME} (\`${KERNEL_SHORT_SHA}\`)"
+            echo "## ${RECOVERY_NAME} — ${DEVICE_TARGET} (\`${KERNEL_SHORT_SHA}\`)"
             echo ""
             echo "| Field | Value |"
             echo "| :--- | :--- |"
-            echo "| **Device** | \`${DEVICE_CODENAME}\` |"
+            echo "| **Target Devices** | \`${DEVICE_TARGET}\` |"
             echo "| **Recovery Manifest** | \`${PRESET}\` — \`${MANIFEST_URL}\` @ \`${MANIFEST_BRANCH}\` |"
             echo "| **Kernel** | \`Linux ${KVER}\` — \`${KERNEL_REPO}\` @ \`${KERNEL_BRANCH}\` (\`${KERNEL_SHORT_SHA}\`) |"
-            echo "| **Defconfig** | \`${KERNEL_DEFCONFIG}\` |"
+            echo "| **Defconfig** | \`${DEFCONFIG}\` |"
             echo "| **Maintainer** | \`${MAINTAINER}\` |"
-            echo "| **Built** | ${BUILD_TS} (${DURATION}s) |"
+            echo "| **Built** | ${BUILD_TS} |"
             echo ""
             echo "### Artifacts & SHA-256 Checksums"
             echo ""
             echo "| File | Size | SHA-256 |"
             echo "| :--- | ---: | :--- |"
-            shopt -s nullglob
             for f in dist/*.img dist/*.zip dist/*.tar; do
               [[ -f "$f" ]] || continue
               fname="$(basename "$f")"
@@ -722,7 +801,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.plan.outputs.release_tag }}
-          name: "${{ inputs.recovery_name }} (${{ needs.plan.outputs.kernel_sha }})"
+          name: "${{ inputs.recovery_name }} (${{ inputs.device_target }} / ${{ needs.plan.outputs.kernel_sha }})"
           prerelease: ${{ inputs.prerelease }}
           make_latest: ${{ !inputs.prerelease }}
           body_path: build-meta/RELEASE_NOTES.md
@@ -735,7 +814,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.release_tag }}
-          TITLE: "${{ inputs.recovery_name }} (${{ needs.plan.outputs.kernel_sha }})"
+          TITLE: "${{ inputs.recovery_name }} (${{ inputs.device_target }} / ${{ needs.plan.outputs.kernel_sha }})"
           IS_PRE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail

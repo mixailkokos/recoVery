@@ -1,6 +1,10 @@
 version: 2.1
 
 parameters:
+  device_target:
+    type: enum
+    default: a12s
+    enum: ["a12s", "m12", "both"]
   recovery_preset:
     type: enum
     default: twrp-12.1
@@ -13,10 +17,7 @@ parameters:
     default: ""
   recovery_name:
     type: string
-    default: "TWRP-a12s"
-  device_codename:
-    type: string
-    default: "a12s"
+    default: "TWRP"
   device_vendor:
     type: string
     default: "samsung"
@@ -40,7 +41,7 @@ parameters:
     default: "android-17"
   kernel_defconfig:
     type: string
-    default: "exynos850-a12snsxx_defconfig"
+    default: "auto"
   maintainer:
     type: string
     default: ""
@@ -49,7 +50,7 @@ parameters:
     default: ""
   custom_banner_subtitle:
     type: string
-    default: "Exynos 850 (a12s / m12 / f12)"
+    default: "auto"
   package_ak3_zip:
     type: boolean
     default: true
@@ -75,6 +76,9 @@ parameters:
 
 jobs:
   build_recovery:
+    parameters:
+      device_codename:
+        type: string
     machine:
       image: ubuntu-2404:current
     resource_class: << pipeline.parameters.resource_class >>
@@ -90,9 +94,10 @@ jobs:
       - checkout
 
       - run:
-          name: Resolve build parameters & cache keys
+          name: Resolve build parameters for << parameters.device_codename >>
           command: |
             set -euo pipefail
+            dev="<< parameters.device_codename >>"
             preset="<< pipeline.parameters.recovery_preset >>"
             case "$preset" in
               twrp-12.1)      def_url="https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git"; def_br="twrp-12.1"; def_pfx="twrp" ;;
@@ -115,10 +120,39 @@ jobs:
             pfx="<< pipeline.parameters.lunch_prefix >>"
             [[ "$pfx" == "auto" ]] && pfx="$def_pfx"
 
+            in_name="<< pipeline.parameters.recovery_name >>"
+            if [[ "${in_name,,}" == *"${dev,,}"* ]]; then
+              dev_rec_name="$in_name"
+            else
+              dev_rec_name="${in_name}-${dev}"
+            fi
+
+            in_defcfg="<< pipeline.parameters.kernel_defconfig >>"
+            if [[ "$in_defcfg" == "auto" || -z "$in_defcfg" ]]; then
+              dev_defcfg="exynos850-a12snsxx_defconfig"
+            else
+              dev_defcfg="$in_defcfg"
+            fi
+
+            in_sub="<< pipeline.parameters.custom_banner_subtitle >>"
+            if [[ "$in_sub" == "auto" || -z "$in_sub" ]]; then
+              case "$dev" in
+                a12s) dev_sub="Samsung Galaxy A12s (Exynos 850)" ;;
+                m12)  dev_sub="Samsung Galaxy M12 / F12 (Exynos 850)" ;;
+                *)    dev_sub="Samsung ${dev} (Exynos 850)" ;;
+              esac
+            else
+              dev_sub="$in_sub"
+            fi
+
             maint="<< pipeline.parameters.maintainer >>"
             maint="${maint:-${CIRCLE_USERNAME:-varifocal}}"
 
             {
+              echo "export DEVICE_CODENAME='${dev}'"
+              echo "export DEV_RECOVERY_NAME='${dev_rec_name}'"
+              echo "export DEV_DEFCONFIG='${dev_defcfg}'"
+              echo "export DEV_BANNER_SUBTITLE='${dev_sub}'"
               echo "export MANIFEST_URL='${m_url}'"
               echo "export MANIFEST_BRANCH='${m_br}'"
               echo "export LUNCH_PREFIX='${pfx}'"
@@ -135,8 +169,8 @@ jobs:
 
       - restore_cache:
           keys:
-            - ccache-rec-v1-<< pipeline.parameters.recovery_preset >>-<< pipeline.parameters.device_codename >>-{{ checksum "device/samsung/a12s/BoardConfig.mk" }}
-            - ccache-rec-v1-<< pipeline.parameters.recovery_preset >>-<< pipeline.parameters.device_codename >>-
+            - ccache-rec-v1-<< pipeline.parameters.recovery_preset >>-<< parameters.device_codename >>-{{ checksum "device/samsung/<< parameters.device_codename >>/BoardConfig.mk" }}
+            - ccache-rec-v1-<< pipeline.parameters.recovery_preset >>-<< parameters.device_codename >>-
             - ccache-rec-v1-<< pipeline.parameters.recovery_preset >>-
 
       - restore_cache:
@@ -203,35 +237,34 @@ jobs:
             repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune --force-sync -j"$(nproc)"
 
       - run:
-          name: Stage device tree & build kernel
+          name: Stage << parameters.device_codename >> device tree & build kernel
           no_output_timeout: 30m
           command: |
             set -euo pipefail
             vendor="<< pipeline.parameters.device_vendor >>"
-            codename="<< pipeline.parameters.device_codename >>"
-            dst="${RECOVERY_ROOT}/device/${vendor}/${codename}"
+            dst="${RECOVERY_ROOT}/device/${vendor}/${DEVICE_CODENAME}"
             rm -rf "$dst"
             mkdir -p "$(dirname "$dst")"
-            cp -a "${PWD}/device/${vendor}/${codename}" "$dst"
+            cp -a "${PWD}/device/${vendor}/${DEVICE_CODENAME}" "$dst"
 
             KERNEL_REPO="<< pipeline.parameters.kernel_repo >>" \
             KERNEL_BRANCH="<< pipeline.parameters.kernel_branch >>" \
-            KERNEL_DEFCONFIG="<< pipeline.parameters.kernel_defconfig >>" \
+            KERNEL_DEFCONFIG="$DEV_DEFCONFIG" \
             DEVICE_TREE_DIR="$dst" \
+            DEVICE_CODENAME="$DEVICE_CODENAME" \
             WORK_DIR="$KERNEL_WORK" \
             META_FILE="${KERNEL_WORK}/kernel_meta.env" \
             bash "${PWD}/scripts/build_kernel.sh"
 
       - run:
-          name: Compile recovery image
+          name: Compile recovery image (<< parameters.device_codename >>)
           no_output_timeout: 90m
           command: |
             set -euo pipefail
             vendor="<< pipeline.parameters.device_vendor >>"
-            codename="<< pipeline.parameters.device_codename >>"
-            dst="${RECOVERY_ROOT}/device/${vendor}/${codename}"
+            dst="${RECOVERY_ROOT}/device/${vendor}/${DEVICE_CODENAME}"
 
-            source "${PWD}/scripts/apply_maintainer.sh" "$MAINTAINER" "$dst" "<< pipeline.parameters.recovery_name >>"
+            source "${PWD}/scripts/apply_maintainer.sh" "$MAINTAINER" "$dst" "$DEV_RECOVERY_NAME"
 
             extra="<< pipeline.parameters.extra_build_flags >>"
             if [[ -n "$extra" ]]; then
@@ -243,7 +276,7 @@ jobs:
             cd "$RECOVERY_ROOT"
             set +u
             source build/envsetup.sh
-            lunch "${LUNCH_PREFIX}_${codename}-<< pipeline.parameters.build_variant >>"
+            lunch "${LUNCH_PREFIX}_${DEVICE_CODENAME}-<< pipeline.parameters.build_variant >>"
             mka -j"$(nproc)" "<< pipeline.parameters.build_target >>"
             set -u
 
@@ -252,9 +285,8 @@ jobs:
           command: |
             set -euo pipefail
             source "${KERNEL_WORK}/kernel_meta.env"
-            codename="<< pipeline.parameters.device_codename >>"
             target="<< pipeline.parameters.build_target >>"
-            out_prod="${RECOVERY_ROOT}/out/target/product/${codename}"
+            out_prod="${RECOVERY_ROOT}/out/target/product/${DEVICE_CODENAME}"
             case "$target" in
               recoveryimage)   raw_img="${out_prod}/recovery.img" ;;
               bootimage)       raw_img="${out_prod}/boot.img" ;;
@@ -264,11 +296,11 @@ jobs:
 
             RAW_IMG="$raw_img" \
             OUT_DIR="${PWD}/dist" \
-            RECOVERY_NAME="<< pipeline.parameters.recovery_name >>" \
+            RECOVERY_NAME="$DEV_RECOVERY_NAME" \
             KERNEL_SHORT_SHA="$KERNEL_SHORT_SHA" \
             KVER="$KVER" \
             MAINTAINER="$MAINTAINER" \
-            BANNER_SUBTITLE="<< pipeline.parameters.custom_banner_subtitle >>" \
+            BANNER_SUBTITLE="$DEV_BANNER_SUBTITLE" \
             AK3_TEMPLATE_DIR="${HOME}/ak3-ready" \
             AK3_OVERLAY_DIR="${PWD}/anykernel3" \
             PACKAGE_AK3_ZIP="<< pipeline.parameters.package_ak3_zip >>" \
@@ -278,7 +310,7 @@ jobs:
             ccache -s || true
 
       - save_cache:
-          key: ccache-rec-v1-<< pipeline.parameters.recovery_preset >>-<< pipeline.parameters.device_codename >>-{{ checksum "device/samsung/a12s/BoardConfig.mk" }}-{{ .Revision }}
+          key: ccache-rec-v1-<< pipeline.parameters.recovery_preset >>-<< parameters.device_codename >>-{{ checksum "device/samsung/<< parameters.device_codename >>/BoardConfig.mk" }}-{{ .Revision }}
           paths:
             - ~/.ccache
 
@@ -289,7 +321,7 @@ jobs:
 
       - store_artifacts:
           path: dist
-          destination: recovery-artifacts
+          destination: recovery-<< parameters.device_codename >>
 
       - when:
           condition: << pipeline.parameters.upload_release >>
@@ -303,24 +335,39 @@ jobs:
                     exit 1
                   fi
                   source "${KERNEL_WORK}/kernel_meta.env"
-                  rec_name="<< pipeline.parameters.recovery_name >>"
-                  safe_name="$(echo "$rec_name" | tr ' /:' '---' | tr -cd 'A-Za-z0-9._-')"
+                  safe_name="$(echo "$DEV_RECOVERY_NAME" | tr ' /:' '---' | tr -cd 'A-Za-z0-9._-')"
                   tag="<< pipeline.parameters.release_tag >>"
                   tag="${tag:-${safe_name}-$(date -u +%Y%m%d)-${KERNEL_SHORT_SHA}}"
-                  title="${rec_name} (${KERNEL_SHORT_SHA})"
+                  title="${DEV_RECOVERY_NAME} (${KERNEL_SHORT_SHA})"
                   pre_flag=()
                   [[ "<< pipeline.parameters.prerelease >>" == "true" ]] && pre_flag+=(--prerelease)
 
                   gh release create "$tag" dist/* \
                     --repo "${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}" \
                     --title "$title" \
-                    --notes "Built on CircleCI by \`${MAINTAINER}\` — kernel \`Linux ${KVER}\` (\`${KERNEL_SHORT_SHA}\`)." \
+                    --notes "Built on CircleCI for \`${DEVICE_CODENAME}\` by \`${MAINTAINER}\` — kernel \`Linux ${KVER}\` (\`${KERNEL_SHORT_SHA}\`)." \
                     "${pre_flag[@]}" || \
                   gh release upload "$tag" dist/* \
                     --repo "${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}" \
                     --clobber
 
 workflows:
-  build_recovery_workflow:
+  build_a12s_flow:
+    when:
+      or:
+        - equal: ["a12s", << pipeline.parameters.device_target >>]
+        - equal: ["both", << pipeline.parameters.device_target >>]
     jobs:
-      - build_recovery
+      - build_recovery:
+          name: build-a12s
+          device_codename: a12s
+
+  build_m12_flow:
+    when:
+      or:
+        - equal: ["m12", << pipeline.parameters.device_target >>]
+        - equal: ["both", << pipeline.parameters.device_target >>]
+    jobs:
+      - build_recovery:
+          name: build-m12
+          device_codename: m12
