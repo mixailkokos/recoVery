@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       device_target:
-        description: "Device build flow to run (a12s, m12, or both in parallel)"
+        description: "Device target"
         required: true
         default: a12s
         type: choice
@@ -13,7 +13,7 @@ on:
           - m12
           - both
       recovery_preset:
-        description: Recovery manifest preset (select 'custom' to use custom URL/branch below)
+        description: "Recovery preset ('custom' uses URL/branch below)"
         required: true
         default: twrp-12.1
         type: choice
@@ -25,125 +25,56 @@ on:
           - pbrp-12.1
           - custom
       manifest_url:
-        description: "Custom recovery manifest URL (overrides preset when set)"
+        description: "Custom manifest URL (optional)"
         required: false
         default: ""
         type: string
       manifest_branch:
-        description: "Custom recovery manifest branch (overrides preset when set)"
+        description: "Custom manifest branch (optional)"
         required: false
         default: ""
         type: string
-      recovery_name:
-        description: "Release/artifact prefix (outputs <recovery_name>-<device>-<kernelsha>.img/.zip/.tar)"
-        required: true
-        default: TWRP
-        type: string
-      device_vendor:
-        description: "Device vendor under device/<vendor>/<device>"
-        required: true
-        default: samsung
-        type: string
-      lunch_prefix:
-        description: "Lunch product prefix ('auto' resolves from preset)"
-        required: true
-        default: auto
-        type: choice
-        options:
-          - auto
-          - twrp
-          - omni
-          - ofox
-          - shrp
-          - pbrp
-          - lineage
-      build_target:
-        description: "Make target to compile"
-        required: true
-        default: recoveryimage
-        type: choice
-        options:
-          - recoveryimage
-          - bootimage
-          - vendorbootimage
-          - adbd
-      build_variant:
-        description: "Lunch build variant"
-        required: true
-        default: eng
-        type: choice
-        options:
-          - eng
-          - userdebug
-          - user
       kernel_repo:
-        description: "Kernel git repository URL (defaults to latest a12s-dev exynos850)"
+        description: "Kernel git URL"
         required: true
         default: https://github.com/a12s-dev/android_kernel_samsung_exynos850.git
         type: string
       kernel_branch:
-        description: "Kernel branch, tag, or commit SHA"
+        description: "Kernel branch, tag, or SHA"
         required: true
         default: android-17
         type: string
-      kernel_defconfig:
-        description: "Kernel defconfig + optional fragments ('auto' -> exynos850-a12snsxx_defconfig)"
-        required: true
-        default: auto
-        type: string
-      kernel_clang_source:
-        description: "Kernel compiler toolchain"
-        required: true
-        default: system-clang-18
-        type: choice
-        options:
-          - system-clang-18
-          - aosp-clang
-      maintainer:
-        description: "Maintainer name (leave blank to auto-use your GitHub username)"
-        required: false
-        default: ""
-        type: string
-      extra_build_flags:
-        description: "Extra KEY=VAL build env exports (space-separated, optional)"
-        required: false
-        default: ""
-        type: string
-      custom_banner_subtitle:
-        description: "AnyKernel3 banner subtitle ('auto' sets per-device Exynos 850 label)"
-        required: false
-        default: auto
-        type: string
-      package_ak3_zip:
-        description: "Build AnyKernel3 flashable zip with custom banner"
-        required: false
-        default: true
-        type: boolean
-      package_odin_tar:
-        description: "Build Odin AP-flashable .tar"
-        required: false
-        default: true
-        type: boolean
       upload_release:
-        description: "Upload outputs + SHA-256 checksums to a GitHub Release"
+        description: "Publish GitHub Release"
         required: false
         default: true
         type: boolean
       release_tag:
-        description: "GitHub Release tag (blank -> <recovery_name>-<target>-<date>-<kernelsha>)"
+        description: "Release tag override (blank = auto)"
         required: false
         default: ""
         type: string
-      prerelease:
-        description: "Mark GitHub Release as a prerelease"
-        required: false
-        default: true
-        type: boolean
       clean_cache:
-        description: "Bypass apt, ccache, and AnyKernel3 caches for a cold build"
+        description: "Bypass caches (cold build)"
         required: false
         default: false
         type: boolean
+
+# Fixed defaults for options removed from the dispatch form
+env:
+  RECOVERY_NAME: TWRP
+  DEVICE_VENDOR: samsung
+  LUNCH_PREFIX: auto
+  BUILD_TARGET: recoveryimage
+  BUILD_VARIANT: eng
+  KERNEL_DEFCONFIG: auto
+  KERNEL_CLANG_SOURCE: system-clang-18
+  MAINTAINER: ""
+  EXTRA_BUILD_FLAGS: ""
+  CUSTOM_BANNER_SUBTITLE: auto
+  PACKAGE_AK3_ZIP: "true"
+  PACKAGE_ODIN_TAR: "true"
+  PRERELEASE: "true"
 
 permissions: {}
 
@@ -187,12 +118,12 @@ jobs:
           PRESET: ${{ inputs.recovery_preset }}
           IN_MANIFEST_URL: ${{ inputs.manifest_url }}
           IN_MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
-          IN_LUNCH_PREFIX: ${{ inputs.lunch_prefix }}
-          IN_RECOVERY_NAME: ${{ inputs.recovery_name }}
-          IN_VENDOR: ${{ inputs.device_vendor }}
+          IN_LUNCH_PREFIX: ${{ env.LUNCH_PREFIX }}
+          IN_RECOVERY_NAME: ${{ env.RECOVERY_NAME }}
+          IN_VENDOR: ${{ env.DEVICE_VENDOR }}
           IN_KERNEL_REPO: ${{ inputs.kernel_repo }}
           IN_KERNEL_BRANCH: ${{ inputs.kernel_branch }}
-          IN_MAINTAINER: ${{ inputs.maintainer }}
+          IN_MAINTAINER: ${{ env.MAINTAINER }}
           IN_RELEASE_TAG: ${{ inputs.release_tag }}
           IN_CLEAN_CACHE: ${{ inputs.clean_cache }}
           GH_ACTOR: ${{ github.actor }}
@@ -321,11 +252,11 @@ jobs:
             echo "| **Devices** | \`${devices_json}\` |"
             echo "| **Recovery Name** | \`${IN_RECOVERY_NAME}\` |"
             echo "| **Preset / Manifest** | \`${PRESET}\` — \`${manifest_url}\` @ \`${manifest_branch}\` |"
-            echo "| **Lunch / Target** | \`${lunch_prefix}_<device>-${{ inputs.build_variant }}\` (\`${{ inputs.build_target }}\`) |"
+            echo "| **Lunch / Target** | \`${lunch_prefix}_<device>-${BUILD_VARIANT}\` (\`${BUILD_TARGET}\`) |"
             echo "| **Kernel** | \`${IN_KERNEL_REPO}\` @ \`${IN_KERNEL_BRANCH}\` (\`${kernel_sha}\`) |"
-            echo "| **Defconfig** | \`${{ inputs.kernel_defconfig }}\` |"
+            echo "| **Defconfig** | \`${KERNEL_DEFCONFIG}\` |"
             echo "| **Maintainer** | \`${maintainer}\` |"
-            echo "| **Outputs** | \`.img\`, AK3 zip: \`${{ inputs.package_ak3_zip }}\`, Odin tar: \`${{ inputs.package_odin_tar }}\`, Release: \`${{ inputs.upload_release }}\` (\`${release_tag}\`) |"
+            echo "| **Outputs** | \`.img\`, AK3 zip: \`${PACKAGE_AK3_ZIP}\`, Odin tar: \`${PACKAGE_ODIN_TAR}\`, Release: \`${{ inputs.upload_release }}\` (\`${release_tag}\`) |"
             echo "| **Cache Salt** | \`${cache_salt}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -358,9 +289,9 @@ jobs:
       - name: Resolve per-device name, defconfig, and banner subtitle
         id: devcfg
         env:
-          IN_RECOVERY_NAME: ${{ inputs.recovery_name }}
-          IN_DEFCONFIG: ${{ inputs.kernel_defconfig }}
-          IN_SUBTITLE: ${{ inputs.custom_banner_subtitle }}
+          IN_RECOVERY_NAME: ${{ env.RECOVERY_NAME }}
+          IN_DEFCONFIG: ${{ env.KERNEL_DEFCONFIG }}
+          IN_SUBTITLE: ${{ env.CUSTOM_BANNER_SUBTITLE }}
         run: |
           set -euo pipefail
           dev="$DEVICE_CODENAME"
@@ -372,13 +303,13 @@ jobs:
             dev_recovery_name="${IN_RECOVERY_NAME}-${dev}"
           fi
 
-          if [[ "$IN_DEFCONFIG" == "auto" || -z "$IN_DEFCONFIG" ]]; then
+          if [[ "$IN_DEFCONFIG" == "auto" \vert{}\vert{} -z "$IN_DEFCONFIG" ]]; then
             dev_defconfig="exynos850-a12snsxx_defconfig"
           else
             dev_defconfig="$IN_DEFCONFIG"
           fi
 
-          if [[ "$IN_SUBTITLE" == "auto" || -z "$IN_SUBTITLE" ]]; then
+          if [[ "$IN_SUBTITLE" == "auto" \vert{}\vert{} -z "$IN_SUBTITLE" ]]; then
             case "$dev" in
               a12s) dev_subtitle="Samsung Galaxy A12s (Exynos 850)" ;;
               m12)  dev_subtitle="Samsung Galaxy M12 / F12 (Exynos 850)" ;;
@@ -508,7 +439,7 @@ jobs:
           ak3_cache="${RUNNER_TEMP}/ak3-cache"
           mkdir -p "$ak3_cache"
 
-          if [[ ! -d "${ak3_cache}/AnyKernel3/.git" || ! -d "${ak3_cache}/AnyKernel3-arm64/.git" ]]; then
+          if [[ ! -d "${ak3_cache}/AnyKernel3/.git" \vert{}\vert{} ! -d "${ak3_cache}/AnyKernel3-arm64/.git" ]]; then
             rm -rf "${ak3_cache}/AnyKernel3" "${ak3_cache}/AnyKernel3-arm64"
             git clone --depth=1 https://github.com/osm0sis/AnyKernel3 "${ak3_cache}/AnyKernel3"
             git clone --depth=1 --branch arm64-tools https://github.com/osm0sis/AnyKernel3 "${ak3_cache}/AnyKernel3-arm64"
@@ -541,11 +472,10 @@ jobs:
       - name: Stage ${{ matrix.device }} device tree & build kernel
         id: kernel
         env:
-          DEVICE_VENDOR: ${{ inputs.device_vendor }}
           KERNEL_REPO: ${{ inputs.kernel_repo }}
           KERNEL_BRANCH: ${{ inputs.kernel_branch }}
           KERNEL_DEFCONFIG: ${{ steps.devcfg.outputs.defconfig }}
-          CLANG_SOURCE: ${{ inputs.kernel_clang_source }}
+          CLANG_SOURCE: ${{ env.KERNEL_CLANG_SOURCE }}
         run: |
           set -euo pipefail
           dst="${RECOVERY_ROOT}/device/${DEVICE_VENDOR}/${DEVICE_CODENAME}"
@@ -579,13 +509,9 @@ jobs:
       - name: Compile recovery image (${{ matrix.device }})
         id: compile
         env:
-          DEVICE_VENDOR: ${{ inputs.device_vendor }}
           LUNCH_PREFIX: ${{ needs.plan.outputs.lunch_prefix }}
-          BUILD_VARIANT: ${{ inputs.build_variant }}
-          BUILD_TARGET: ${{ inputs.build_target }}
           MAINTAINER: ${{ needs.plan.outputs.maintainer }}
           RECOVERY_NAME: ${{ steps.devcfg.outputs.recovery_name }}
-          EXTRA_BUILD_FLAGS: ${{ inputs.extra_build_flags }}
         run: |
           set -euo pipefail
           start_epoch="$(date +%s)"
@@ -618,14 +544,11 @@ jobs:
 
       - name: Package .img, AnyKernel3 .zip, Odin .tar, and SHA-256 sums (${{ matrix.device }})
         env:
-          BUILD_TARGET: ${{ inputs.build_target }}
           RECOVERY_NAME: ${{ steps.devcfg.outputs.recovery_name }}
           KERNEL_SHORT_SHA: ${{ steps.kernel.outputs.kernel_short_sha }}
           KVER: ${{ steps.kernel.outputs.kver }}
           MAINTAINER: ${{ needs.plan.outputs.maintainer }}
           BANNER_SUBTITLE: ${{ steps.devcfg.outputs.banner_subtitle }}
-          PACKAGE_AK3_ZIP: ${{ inputs.package_ak3_zip }}
-          PACKAGE_ODIN_TAR: ${{ inputs.package_odin_tar }}
         run: |
           set -euo pipefail
           out_prod="${RECOVERY_ROOT}/out/target/product/${DEVICE_CODENAME}"
@@ -711,7 +634,6 @@ jobs:
         id: notes
         env:
           DEVICE_TARGET: ${{ inputs.device_target }}
-          RECOVERY_NAME: ${{ inputs.recovery_name }}
           PRESET: ${{ inputs.recovery_preset }}
           MANIFEST_URL: ${{ needs.plan.outputs.manifest_url }}
           MANIFEST_BRANCH: ${{ needs.plan.outputs.manifest_branch }}
@@ -801,9 +723,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.plan.outputs.release_tag }}
-          name: "${{ inputs.recovery_name }} (${{ inputs.device_target }} / ${{ needs.plan.outputs.kernel_sha }})"
-          prerelease: ${{ inputs.prerelease }}
-          make_latest: ${{ !inputs.prerelease }}
+          name: "${{ env.RECOVERY_NAME }} (${{ inputs.device_target }} / ${{ needs.plan.outputs.kernel_sha }})"
+          prerelease: ${{ env.PRERELEASE == 'true' }}
+          make_latest: ${{ env.PRERELEASE != 'true' }}
           body_path: build-meta/RELEASE_NOTES.md
           fail_on_unmatched_files: true
           files: |
@@ -814,8 +736,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.release_tag }}
-          TITLE: "${{ inputs.recovery_name }} (${{ inputs.device_target }} / ${{ needs.plan.outputs.kernel_sha }})"
-          IS_PRE: ${{ inputs.prerelease }}
+          TITLE: "${{ env.RECOVERY_NAME }} (${{ inputs.device_target }} / ${{ needs.plan.outputs.kernel_sha }})"
+          IS_PRE: ${{ env.PRERELEASE }}
         run: |
           set -euo pipefail
           pre_flag=()
