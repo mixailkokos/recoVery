@@ -1,3 +1,9 @@
+<p align="center">
+  <a href="https://varifocal.github.io/projects/">
+    <img src="./.github/readme-card.svg" width="100%" alt="recoVery" />
+  </a>
+</p>
+
 # recoVery
 
 Recovery device trees and CI build pipelines (GitHub Actions + CircleCI) for Samsung Galaxy A12s (`a12s`) and Galaxy M12 / F12 (`m12`).
