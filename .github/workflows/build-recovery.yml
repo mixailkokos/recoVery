@@ -78,6 +78,9 @@ env:
   PACKAGE_AK3_ZIP: "true"
   PACKAGE_ODIN_TAR: "true"
   PRERELEASE: "true"
+  # Self-imposed build job budget (seconds). The compile step stops cleanly
+  # before this, saves ccache, and the next run continues from the cache.
+  MAX_JOB_SECONDS: "3480"
 
 permissions: {}
 
@@ -333,6 +336,9 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Record job start time
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Resolve per-device name, defconfig, and banner subtitle
         id: devcfg
         env:
@@ -454,11 +460,12 @@ jobs:
           git config --global color.ui false
 
       - name: Restore ccache (${{ matrix.device }})
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-${{ matrix.device }}-${{ needs.plan.outputs.tree_hash }}-${{ needs.plan.outputs.kernel_sha }}
+          key: ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-${{ matrix.device }}-${{ needs.plan.outputs.tree_hash }}-${{ needs.plan.outputs.kernel_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-${{ matrix.device }}-${{ needs.plan.outputs.tree_hash }}-${{ needs.plan.outputs.kernel_sha }}-
             ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-${{ matrix.device }}-${{ needs.plan.outputs.tree_hash }}-
             ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-${{ matrix.device }}-
             ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-
@@ -513,54 +520,151 @@ jobs:
           cp -a "${ak3_cache}/AnyKernel3" "${RUNNER_TEMP}/ak3-ready"
           cp -f "${ak3_cache}/AnyKernel3-arm64/"* "${RUNNER_TEMP}/ak3-ready/tools/"
 
-      - name: Sync recovery manifest
+      - name: Restore kernel prebuilt cache (${{ matrix.device }})
+        id: kernel-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/kernel-prebuilt
+          key: kernel-rec-${{ needs.plan.outputs.cache_salt }}-${{ matrix.device }}-${{ needs.plan.outputs.kernel_sha }}-${{ steps.devcfg.outputs.defconfig }}-${{ env.KERNEL_CLANG_SOURCE }}-${{ needs.plan.outputs.tree_hash }}
+
+      - name: Sync recovery manifest & build kernel (${{ matrix.device }})
+        id: kernel
         env:
           MANIFEST_URL: ${{ needs.plan.outputs.manifest_url }}
           MANIFEST_BRANCH: ${{ needs.plan.outputs.manifest_branch }}
-        run: |
-          set -euo pipefail
-          cd "$RECOVERY_ROOT"
-          repo init --depth=1 -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" --git-lfs
-          for attempt in 1 2 3; do
-            if repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune --force-sync -j"$(nproc)"; then
-              break
-            fi
-            echo "::warning::repo sync attempt ${attempt} failed; retrying with -j4..."
-            sleep 5
-            if [[ "$attempt" -eq 3 ]]; then
-              repo sync -c --no-clone-bundle --no-tags --force-sync -j4
-            fi
-          done
-          df -h "$RECOVERY_ROOT"
-
-      - name: Stage ${{ matrix.device }} device tree & build kernel
-        id: kernel
-        env:
+          PRESET: ${{ inputs.recovery_preset }}
           KERNEL_REPO: ${{ inputs.kernel_repo }}
           KERNEL_BRANCH: ${{ inputs.kernel_branch }}
           KERNEL_DEFCONFIG: ${{ steps.devcfg.outputs.defconfig }}
           CLANG_SOURCE: ${{ env.KERNEL_CLANG_SOURCE }}
+          KERNEL_CACHE_HIT: ${{ steps.kernel-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           dst="${RECOVERY_ROOT}/device/${DEVICE_VENDOR}/${DEVICE_CODENAME}"
-          rm -rf "$dst"
+          rm -rf "$dst" "${KERNEL_WORK}/kernel-src" "${KERNEL_WORK}/kernel-obj"
           mkdir -p "$(dirname "$dst")"
           cp -a "${GITHUB_WORKSPACE}/device/${DEVICE_VENDOR}/${DEVICE_CODENAME}" "$dst"
 
-          clang_bin=""
-          if [[ "$CLANG_SOURCE" == "aosp-clang" ]]; then
-            aosp_clang="$(find "${RECOVERY_ROOT}/prebuilts/clang/host/linux-x86" -maxdepth 3 -path '*/bin/clang' 2>/dev/null | sort -V | tail -n 1 || true)"
-            if [[ -n "$aosp_clang" ]]; then
-              clang_bin="$(dirname "$aosp_clang")"
+          adapt_device_tree() {
+            # In Android 17 (LineageOS 24.x) version_util.mk marks PLATFORM_*
+            # variables read-only before BoardConfig.mk is parsed. The overrides
+            # inherited from the TWRP-oriented board config must be dropped.
+            if [[ "$PRESET" == lineage* ]]; then
+              local bc="${dst}/BoardConfig.mk"
+              sed -i -E '/^(PLATFORM_VERSION|PLATFORM_VERSION_LAST_STABLE|PLATFORM_SECURITY_PATCH|VENDOR_SECURITY_PATCH|BOOT_SECURITY_PATCH)[[:space:]]*:?=/d' "$bc"
+              echo "--- version lines left in BoardConfig.mk:"
+              grep -nE 'PLATFORM_|SECURITY_PATCH' "$bc" || true
             fi
+          }
+          adapt_device_tree
+
+          kernel_cache="${RUNNER_TEMP}/kernel-prebuilt"
+          need_kernel=1
+          if [[ "$KERNEL_CACHE_HIT" == "true" && -f "${kernel_cache}/kernel_meta.env" && -f "${kernel_cache}/prebuilt/Image" ]]; then
+            need_kernel=0
+            echo "Using cached kernel prebuilts"
+            rm -rf "${dst}/prebuilt"
+            cp -a "${kernel_cache}/prebuilt" "${dst}/prebuilt"
+            cp -f "${kernel_cache}/kernel_meta.env" "${KERNEL_WORK}/kernel_meta.env"
           fi
 
-          DEVICE_TREE_DIR="$dst" \
-          DEVICE_CODENAME="$DEVICE_CODENAME" \
-          WORK_DIR="$KERNEL_WORK" \
-          META_FILE="${KERNEL_WORK}/kernel_meta.env" \
-          CLANG_BIN="$clang_bin" \
-          bash "${GITHUB_WORKSPACE}/scripts/build_kernel.sh"
+          sync_log="${KERNEL_WORK}/repo-sync.log"
+          sync_rc_file="${KERNEL_WORK}/repo-sync.rc"
+          kernel_log="${KERNEL_WORK}/kernel-build.log"
+          rm -f "$sync_rc_file"
+
+          do_sync() {
+            cd "$RECOVERY_ROOT"
+            repo init --depth=1 -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" --git-lfs
+            local attempt
+            for attempt in 1 2 3; do
+              if repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune --force-sync -j"$(nproc)"; then
+                return 0
+              fi
+              echo "::warning::repo sync attempt ${attempt} failed; retrying..."
+              sleep 5
+            done
+            repo sync -c --no-clone-bundle --no-tags --force-sync -j4
+          }
+
+          finish_sync() {
+            # The .repo metadata is not needed after sync and wastes disk space.
+            rm -rf "${RECOVERY_ROOT}/.repo"
+            df -h "$RECOVERY_ROOT" || true
+          }
+
+          if [[ "$need_kernel" == "1" ]]; then
+            echo "Starting repo sync in background and kernel build in foreground..."
+            (
+              set +e
+              do_sync
+              rc=$?
+              finish_sync
+              echo "$rc" > "$sync_rc_file"
+              exit "$rc"
+            ) > "$sync_log" 2>&1 &
+            sync_pid=$!
+
+            set +e
+            DEVICE_TREE_DIR="$dst" \
+            DEVICE_CODENAME="$DEVICE_CODENAME" \
+            WORK_DIR="$KERNEL_WORK" \
+            META_FILE="${KERNEL_WORK}/kernel_meta.env" \
+            CLANG_BIN="" \
+            bash "${GITHUB_WORKSPACE}/scripts/build_kernel.sh" 2>&1 | tee "$kernel_log"
+            krc=${PIPESTATUS[0]}
+            set -e
+
+            if [[ "$krc" -ne 0 ]]; then
+              echo "::error::Kernel build failed (rc=${krc})"
+              kill "$sync_pid" 2>/dev/null || true
+              tail -n 80 "$kernel_log" || true
+              exit 1
+            fi
+
+            set +e
+            wait "$sync_pid"
+            set -e
+            src_rc="$(cat "$sync_rc_file" 2>/dev/null || echo 1)"
+            echo "Kernel build rc=${krc}, repo sync rc=${src_rc}"
+
+            if [[ "$src_rc" -ne 0 ]]; then
+              echo "::error::repo sync failed (rc=${src_rc})"
+              tail -n 120 "$sync_log" || true
+              exit 1
+            fi
+            echo "--- repo sync tail:"
+            tail -n 15 "$sync_log" || true
+
+            mkdir -p "$kernel_cache"
+            rm -rf "${kernel_cache}/prebuilt"
+            cp -a "${dst}/prebuilt" "${kernel_cache}/prebuilt"
+            cp -f "${KERNEL_WORK}/kernel_meta.env" "${kernel_cache}/kernel_meta.env"
+            echo "kernel_cache_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            set +e
+            do_sync 2>&1 | tee "$sync_log"
+            src_rc=${PIPESTATUS[0]}
+            set -e
+            finish_sync
+            if [[ "$src_rc" -ne 0 ]]; then
+              echo "::error::repo sync failed (rc=${src_rc})"
+              exit 1
+            fi
+            echo "kernel_cache_ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # repo sync --force-sync should never touch our unmanaged device dir,
+          # but recover if it did.
+          if [[ ! -f "${dst}/BoardConfig.mk" ]]; then
+            echo "Device tree missing after sync; re-staging from workspace"
+            rm -rf "$dst"
+            mkdir -p "$(dirname "$dst")"
+            cp -a "${GITHUB_WORKSPACE}/device/${DEVICE_VENDOR}/${DEVICE_CODENAME}" "$dst"
+            adapt_device_tree
+          fi
+
+          rm -rf "${KERNEL_WORK}/kernel-src" "${KERNEL_WORK}/kernel-obj" "${KERNEL_WORK}/mkdtboimg.py" 2>/dev/null || true
 
           # shellcheck disable=SC1090
           source "${KERNEL_WORK}/kernel_meta.env"
@@ -570,17 +674,13 @@ jobs:
             echo "kver=${KVER}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Adapt device tree for LineageOS (${{ matrix.device }})
-        if: startsWith(inputs.recovery_preset, 'lineage')
-        run: |
-          set -euo pipefail
-          bc="${RECOVERY_ROOT}/device/${DEVICE_VENDOR}/${DEVICE_CODENAME}/BoardConfig.mk"
-          # In Android 17 (LineageOS 24.x) version_util.mk marks PLATFORM_*
-          # variables read-only before BoardConfig.mk is parsed. The overrides
-          # inherited from the TWRP-oriented board config must be dropped.
-          sed -i -E '/^(PLATFORM_VERSION|PLATFORM_VERSION_LAST_STABLE|PLATFORM_SECURITY_PATCH|VENDOR_SECURITY_PATCH|BOOT_SECURITY_PATCH)[[:space:]]*:?=/d' "$bc"
-          echo "--- version lines left in BoardConfig.mk:"
-          grep -nE 'PLATFORM_|SECURITY_PATCH' "$bc" || true
+      - name: Save kernel prebuilt cache (${{ matrix.device }})
+        if: steps.kernel.outputs.kernel_cache_ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/kernel-prebuilt
+          key: kernel-rec-${{ needs.plan.outputs.cache_salt }}-${{ matrix.device }}-${{ needs.plan.outputs.kernel_sha }}-${{ steps.devcfg.outputs.defconfig }}-${{ env.KERNEL_CLANG_SOURCE }}-${{ needs.plan.outputs.tree_hash }}
 
       - name: Compile recovery image (${{ matrix.device }})
         id: compile
@@ -590,6 +690,7 @@ jobs:
           RECOVERY_NAME: ${{ steps.devcfg.outputs.recovery_name }}
         run: |
           set -euo pipefail
+          echo "started=true" >> "$GITHUB_OUTPUT"
           start_epoch="$(date +%s)"
           dst="${RECOVERY_ROOT}/device/${DEVICE_VENDOR}/${DEVICE_CODENAME}"
 
@@ -608,6 +709,27 @@ jobs:
           fi
 
           cd "$RECOVERY_ROOT"
+
+          # Soong's Android.bp analysis is memory hungry; tune the Go GC so
+          # soong_build stays inside the 15 GiB runner instead of thrashing swap.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("build/soong/ui/build/soong.go")
+          s = p.read_text()
+          needle = "\tvar allArgs []string\n"
+          if 'invocationEnv["GOGC"]' not in s:
+              inject = ('\t// Keep soong_build within the runner memory budget.\n'
+                        '\tinvocationEnv["GOGC"] = "50"\n'
+                        '\tinvocationEnv["GOMEMLIMIT"] = "10GiB"\n\n')
+              if needle not in s:
+                  raise SystemExit("soong.go: injection point not found")
+              s = s.replace(needle, inject + needle, 1)
+              p.write_text(s)
+              print("Patched build/soong/ui/build/soong.go with GOGC/GOMEMLIMIT")
+          else:
+              print("soong.go already patched")
+          PY
+
           set +u
           # shellcheck disable=SC1091
           source build/envsetup.sh
@@ -627,11 +749,57 @@ jobs:
             echo "Lunching: ${lunch_product}-${BUILD_VARIANT}"
             lunch "${lunch_product}-${BUILD_VARIANT}"
           fi
-          mka -j"$(nproc)" "$BUILD_TARGET"
           set -u
+
+          # Self-limit the compile so the job finishes cleanly (and saves its
+          # ccache) before any external job budget can cancel it mid-flight.
+          now_epoch="$(date +%s)"
+          elapsed=$(( now_epoch - ${JOB_START_EPOCH:-$now_epoch} ))
+          max_job="${MAX_JOB_SECONDS:-3480}"
+          reserve=210
+          limit=$(( max_job - elapsed - reserve ))
+          if (( limit < 300 )); then
+            echo "::error::Not enough job time left for compile (limit=${limit}s, elapsed=${elapsed}s, max=${max_job}s)."
+            echo "duration=0" >> "$GITHUB_OUTPUT"
+            echo "completed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Compile budget: ${limit}s (job age ${elapsed}s, job cap ${max_job}s)"
+
+          set +e
+          timeout --kill-after=30s "${limit}s" \
+            build/soong/soong_ui.bash --build-mode --all-modules --dir="$RECOVERY_ROOT" \
+            -j"$(nproc)" "$BUILD_TARGET"
+          make_rc=$?
+          set -e
 
           end_epoch="$(date +%s)"
           echo "duration=$((end_epoch - start_epoch))" >> "$GITHUB_OUTPUT"
+          echo "make_rc=${make_rc}" >> "$GITHUB_OUTPUT"
+
+          if [[ "$make_rc" -eq 0 ]]; then
+            echo "completed=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$make_rc" -eq 124 || "$make_rc" -eq 137 ]]; then
+            echo "completed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Compile budget (${limit}s) reached at job age $((end_epoch - ${JOB_START_EPOCH:-$end_epoch}))s; ccache progress will be saved for the next run."
+          else
+            echo "completed=false" >> "$GITHUB_OUTPUT"
+            exit "$make_rc"
+          fi
+
+      - name: Save ccache (${{ matrix.device }})
+        if: always() && steps.compile.outputs.started == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-rec-${{ needs.plan.outputs.cache_salt }}-${{ inputs.recovery_preset }}-${{ matrix.device }}-${{ needs.plan.outputs.tree_hash }}-${{ needs.plan.outputs.kernel_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Check compile completion (${{ matrix.device }})
+        if: always() && steps.compile.outcome == 'success' && steps.compile.outputs.completed != 'true'
+        run: |
+          echo "::error::Compile did not finish within the job budget; ccache progress was saved. Re-run the workflow to continue from the cache."
+          exit 1
 
       - name: Package .img, AnyKernel3 .zip, Odin .tar, and SHA-256 sums (${{ matrix.device }})
         env:
