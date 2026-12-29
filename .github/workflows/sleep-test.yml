@@ -1,0 +1,13 @@
+name: Sleep time-limit test
+on:
+  workflow_dispatch:
+jobs:
+  sleep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Sleep 70 minutes
+        run: |
+          echo "start $(date -u +%FT%TZ)"
+          sleep 4200
+          echo "done $(date -u +%FT%TZ)"
