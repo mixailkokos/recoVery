@@ -611,7 +611,22 @@ jobs:
           set +u
           # shellcheck disable=SC1091
           source build/envsetup.sh
-          lunch "${LUNCH_PREFIX}_${DEVICE_CODENAME}-${BUILD_VARIANT}"
+          lunch_product="${LUNCH_PREFIX}_${DEVICE_CODENAME}"
+          lunch_release=""
+          if [[ -f vendor/lineage/vars/aosp_target_release ]]; then
+            # LineageOS 23+ (Android 16+) requires an explicit target release
+            # (bp4a, cp2a, ...) and no longer accepts PRODUCT-VARIANT.
+            # shellcheck disable=SC1091
+            source vendor/lineage/vars/aosp_target_release
+            lunch_release="${aosp_target_release:-}"
+          fi
+          if [[ -n "$lunch_release" ]]; then
+            echo "Lunching: ${lunch_product} ${lunch_release} ${BUILD_VARIANT}"
+            lunch "$lunch_product" "$lunch_release" "$BUILD_VARIANT"
+          else
+            echo "Lunching: ${lunch_product}-${BUILD_VARIANT}"
+            lunch "${lunch_product}-${BUILD_VARIANT}"
+          fi
           mka -j"$(nproc)" "$BUILD_TARGET"
           set -u
 
