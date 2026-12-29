@@ -18,6 +18,8 @@ on:
         default: twrp-12.1
         type: choice
         options:
+          - lineage-24.0
+          - lineage-23.2
           - twrp-12.1
           - twrp-11
           - orangefox-12.1
@@ -42,7 +44,7 @@ on:
       kernel_branch:
         description: "Kernel branch, tag, or SHA"
         required: true
-        default: android-17
+        default: pixelos-17.0
         type: string
       upload_release:
         description: "Publish GitHub Release"
@@ -62,11 +64,12 @@ on:
 
 # Fixed defaults for options removed from the dispatch form
 env:
-  RECOVERY_NAME: TWRP
+  # "auto" = pick the name/prefix/variant from the recovery_preset (see plan job)
+  RECOVERY_NAME: auto
   DEVICE_VENDOR: samsung
   LUNCH_PREFIX: auto
   BUILD_TARGET: recoveryimage
-  BUILD_VARIANT: eng
+  BUILD_VARIANT: auto
   KERNEL_DEFCONFIG: auto
   KERNEL_CLANG_SOURCE: system-clang-18
   MAINTAINER: ""
@@ -94,6 +97,8 @@ jobs:
       manifest_url: ${{ steps.resolve.outputs.manifest_url }}
       manifest_branch: ${{ steps.resolve.outputs.manifest_branch }}
       lunch_prefix: ${{ steps.resolve.outputs.lunch_prefix }}
+      recovery_name: ${{ steps.resolve.outputs.recovery_name }}
+      build_variant: ${{ steps.resolve.outputs.build_variant }}
       maintainer: ${{ steps.resolve.outputs.maintainer }}
       safe_name: ${{ steps.resolve.outputs.safe_name }}
       kernel_sha: ${{ steps.resolve.outputs.kernel_sha }}
@@ -120,6 +125,7 @@ jobs:
           IN_MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
           IN_LUNCH_PREFIX: ${{ env.LUNCH_PREFIX }}
           IN_RECOVERY_NAME: ${{ env.RECOVERY_NAME }}
+          IN_BUILD_VARIANT: ${{ env.BUILD_VARIANT }}
           IN_VENDOR: ${{ env.DEVICE_VENDOR }}
           IN_KERNEL_REPO: ${{ inputs.kernel_repo }}
           IN_KERNEL_BRANCH: ${{ inputs.kernel_branch }}
@@ -148,35 +154,61 @@ jobs:
           done
 
           case "$PRESET" in
+            lineage-24.0)
+              default_url="https://github.com/LineageOS/android.git"
+              default_branch="lineage-24.0"
+              default_prefix="lineage"
+              default_name="LineageOS"
+              default_variant="userdebug"
+              ;;
+            lineage-23.2)
+              default_url="https://github.com/LineageOS/android.git"
+              default_branch="lineage-23.2"
+              default_prefix="lineage"
+              default_name="LineageOS"
+              default_variant="userdebug"
+              ;;
             twrp-12.1)
               default_url="https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git"
               default_branch="twrp-12.1"
               default_prefix="twrp"
+              default_name="TWRP"
+              default_variant="eng"
               ;;
             twrp-11)
               default_url="https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git"
               default_branch="twrp-11"
               default_prefix="twrp"
+              default_name="TWRP"
+              default_variant="eng"
               ;;
             orangefox-12.1)
               default_url="https://gitlab.com/OrangeFox/manifest.git"
               default_branch="fox_12.1"
               default_prefix="twrp"
+              default_name="OrangeFox"
+              default_variant="eng"
               ;;
             shrp-12.1)
               default_url="https://github.com/SHRP/manifest.git"
               default_branch="shrp_12.1"
               default_prefix="twrp"
+              default_name="SHRP"
+              default_variant="eng"
               ;;
             pbrp-12.1)
               default_url="https://github.com/PitchBlackRecoveryProject/manifest_pb.git"
               default_branch="android-12.1"
               default_prefix="twrp"
+              default_name="PBRP"
+              default_variant="eng"
               ;;
             custom)
               default_url=""
               default_branch=""
               default_prefix="twrp"
+              default_name="TWRP"
+              default_variant="eng"
               ;;
             *)
               echo "::error::Unsupported recovery_preset: ${PRESET}"
@@ -191,15 +223,27 @@ jobs:
             exit 1
           fi
 
-          if [[ "$IN_LUNCH_PREFIX" == "auto" ]]; then
+          if [[ "$IN_LUNCH_PREFIX" == "auto" || -z "$IN_LUNCH_PREFIX" ]]; then
             lunch_prefix="$default_prefix"
           else
             lunch_prefix="$IN_LUNCH_PREFIX"
           fi
 
+          if [[ "$IN_RECOVERY_NAME" == "auto" || -z "$IN_RECOVERY_NAME" ]]; then
+            recovery_name="$default_name"
+          else
+            recovery_name="$IN_RECOVERY_NAME"
+          fi
+
+          if [[ "$IN_BUILD_VARIANT" == "auto" || -z "$IN_BUILD_VARIANT" ]]; then
+            build_variant="$default_variant"
+          else
+            build_variant="$IN_BUILD_VARIANT"
+          fi
+
           maintainer="${IN_MAINTAINER:-$GH_ACTOR}"
           maintainer="$(echo "$maintainer" | xargs)"
-          safe_name="$(echo "$IN_RECOVERY_NAME" | tr ' /:' '---' | tr -cd 'A-Za-z0-9._-')"
+          safe_name="$(echo "$recovery_name" | tr ' /:' '---' | tr -cd 'A-Za-z0-9._-')"
 
           build_date="$(date -u +%Y%m%d)"
           build_ts="$(date -u '+%Y-%m-%d %H:%M UTC')"
@@ -232,6 +276,8 @@ jobs:
             echo "manifest_url=${manifest_url}"
             echo "manifest_branch=${manifest_branch}"
             echo "lunch_prefix=${lunch_prefix}"
+            echo "recovery_name=${recovery_name}"
+            echo "build_variant=${build_variant}"
             echo "maintainer=${maintainer}"
             echo "safe_name=${safe_name}"
             echo "kernel_sha=${kernel_sha}"
@@ -250,9 +296,9 @@ jobs:
             echo "| Setting | Value |"
             echo "| :--- | :--- |"
             echo "| **Devices** | \`${devices_json}\` |"
-            echo "| **Recovery Name** | \`${IN_RECOVERY_NAME}\` |"
+            echo "| **Recovery Name** | \`${recovery_name}\` |"
             echo "| **Preset / Manifest** | \`${PRESET}\` — \`${manifest_url}\` @ \`${manifest_branch}\` |"
-            echo "| **Lunch / Target** | \`${lunch_prefix}_<device>-${BUILD_VARIANT}\` (\`${BUILD_TARGET}\`) |"
+            echo "| **Lunch / Target** | \`${lunch_prefix}_<device>-${build_variant}\` (\`${BUILD_TARGET}\`) |"
             echo "| **Kernel** | \`${IN_KERNEL_REPO}\` @ \`${IN_KERNEL_BRANCH}\` (\`${kernel_sha}\`) |"
             echo "| **Defconfig** | \`${KERNEL_DEFCONFIG}\` |"
             echo "| **Maintainer** | \`${maintainer}\` |"
@@ -264,7 +310,7 @@ jobs:
     name: Build (${{ matrix.device }})
     needs: plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 340
     permissions:
       contents: read
     strategy:
@@ -274,6 +320,7 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive
       DEVICE_CODENAME: ${{ matrix.device }}
+      BUILD_VARIANT: ${{ needs.plan.outputs.build_variant }}
       APT_PACKAGES: >-
         bc bison build-essential ccache cpio curl file flex gawk git git-lfs
         gnupg gperf jq libelf-dev liblz4-tool libncurses5-dev libsdl1.2-dev
@@ -289,7 +336,7 @@ jobs:
       - name: Resolve per-device name, defconfig, and banner subtitle
         id: devcfg
         env:
-          IN_RECOVERY_NAME: ${{ env.RECOVERY_NAME }}
+          IN_RECOVERY_NAME: ${{ needs.plan.outputs.recovery_name }}
           IN_DEFCONFIG: ${{ env.KERNEL_DEFCONFIG }}
           IN_SUBTITLE: ${{ env.CUSTOM_BANNER_SUBTITLE }}
         run: |
@@ -325,27 +372,44 @@ jobs:
             echo "banner_subtitle=${dev_subtitle}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Reclaim disk space & prepare /mnt workspace
+      - name: Reclaim disk space & prepare compressed workspace
         run: |
           set -euo pipefail
           bash scripts/cleanup_disk.sh
 
-          if [[ -d /mnt && -w /mnt ]] || sudo test -d /mnt; then
-            sudo mkdir -p /mnt/recovery-src /mnt/recovery-ccache /mnt/kernel-work
-            sudo chown -R "$(id -u):$(id -g)" /mnt/recovery-src /mnt/recovery-ccache /mnt/kernel-work
-            work_root="/mnt/recovery-src"
-            ccache_dir="/mnt/recovery-ccache"
-            kwork_dir="/mnt/kernel-work"
-          else
-            mkdir -p "${RUNNER_TEMP}/recovery-src" "${HOME}/.ccache" "${RUNNER_TEMP}/kernel-work"
-            work_root="${RUNNER_TEMP}/recovery-src"
-            ccache_dir="${HOME}/.ccache"
-            kwork_dir="${RUNNER_TEMP}/kernel-work"
+          # A full LineageOS tree is far too big for the raw runner disk, so keep
+          # the source, build output and ccache on a zstd-compressed btrfs image.
+          if ! command -v mkfs.btrfs >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq btrfs-progs >/dev/null
           fi
+
+          root_free="$(df --output=avail -BG / | tail -1 | tr -dc '0-9')"
+          img_gb=$(( root_free - 8 ))
+          echo "Free on /: ${root_free}G -> compressed workspace image: ${img_gb}G"
+          if [[ "$img_gb" -lt 20 ]]; then
+            echo "::error::Not enough disk space for the build workspace (${root_free}G free)."
+            exit 1
+          fi
+
+          sudo rm -f /forge.img
+          if ! sudo fallocate -l "${img_gb}G" /forge.img 2>/dev/null; then
+            sudo truncate -s "${img_gb}G" /forge.img
+          fi
+          sudo mkfs.btrfs -f -q /forge.img
+          sudo mkdir -p /aosp
+          sudo mount -o loop,compress-force=zstd:3,noatime /forge.img /aosp
+          sudo chown "$(id -u):$(id -g)" /aosp
+          mkdir -p /aosp/recovery-src /aosp/recovery-ccache /aosp/kernel-work
+
+          work_root="/aosp/recovery-src"
+          ccache_dir="/aosp/recovery-ccache"
+          kwork_dir="/aosp/kernel-work"
 
           apt_cache_dir="${RUNNER_TEMP}/apt-cache"
           mkdir -p "${apt_cache_dir}/partial"
 
+          df -h / /aosp
           {
             echo "RECOVERY_ROOT=${work_root}"
             echo "CCACHE_DIR=${ccache_dir}"
@@ -506,6 +570,18 @@ jobs:
             echo "kver=${KVER}"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Adapt device tree for LineageOS (${{ matrix.device }})
+        if: startsWith(inputs.recovery_preset, 'lineage')
+        run: |
+          set -euo pipefail
+          bc="${RECOVERY_ROOT}/device/${DEVICE_VENDOR}/${DEVICE_CODENAME}/BoardConfig.mk"
+          # In Android 17 (LineageOS 24.x) version_util.mk marks PLATFORM_*
+          # variables read-only before BoardConfig.mk is parsed. The overrides
+          # inherited from the TWRP-oriented board config must be dropped.
+          sed -i -E '/^(PLATFORM_VERSION|PLATFORM_VERSION_LAST_STABLE|PLATFORM_SECURITY_PATCH|VENDOR_SECURITY_PATCH|BOOT_SECURITY_PATCH)[[:space:]]*:?=/d' "$bc"
+          echo "--- version lines left in BoardConfig.mk:"
+          grep -nE 'PLATFORM_|SECURITY_PATCH' "$bc" || true
+
       - name: Compile recovery image (${{ matrix.device }})
         id: compile
         env:
@@ -616,6 +692,8 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+    env:
+      RECOVERY_NAME: ${{ needs.plan.outputs.recovery_name }}
     steps:
       - name: Download per-device recovery artifacts
         uses: actions/download-artifact@v4

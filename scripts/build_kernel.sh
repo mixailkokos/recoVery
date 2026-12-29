@@ -139,6 +139,8 @@ DTB_CFG="${DEVICE_TREE_DIR}/configs/kernel/exynos850.cfg"
 DEVICE_CODENAME="${DEVICE_CODENAME:-$(basename "$DEVICE_TREE_DIR")}"
 DTBO_CFG="${DEVICE_TREE_DIR}/configs/kernel/${DEVICE_CODENAME}.cfg"
 DTS_OUT="${KOBJ}/arch/arm64/boot/dts/exynos"
+# Device DTBOs (samsung/a12s, samsung/m12) are built under dts/samsung/<codename>
+DTBO_OUT="${KOBJ}/arch/arm64/boot/dts/samsung/${DEVICE_CODENAME}"
 
 if [[ -f "$DTB_CFG" && -d "$DTS_OUT" ]]; then
   python3 "$MKDTBOIMG" cfg_create "${PREBUILT_DIR}/dtb/dtb.img" "$DTB_CFG" -d "$DTS_OUT"
@@ -148,7 +150,9 @@ else
   find "${KOBJ}/arch/arm64/boot/dts" -name '*.dtb' -exec cp -f {} "${PREBUILT_DIR}/dtb/" \;
 fi
 
-if [[ -f "$DTBO_CFG" && -d "$DTS_OUT" ]]; then
+if [[ -f "$DTBO_CFG" && -d "$DTBO_OUT" ]]; then
+  python3 "$MKDTBOIMG" cfg_create "${PREBUILT_DIR}/dtbo.img" "$DTBO_CFG" -d "$DTBO_OUT"
+elif [[ -f "$DTBO_CFG" && -d "$DTS_OUT" ]]; then
   python3 "$MKDTBOIMG" cfg_create "${PREBUILT_DIR}/dtbo.img" "$DTBO_CFG" -d "$DTS_OUT"
 fi
 
